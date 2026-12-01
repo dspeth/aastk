@@ -14,6 +14,7 @@ import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.colors import Normalize
 from matplotlib.cm import ScalarMappable
+import numpy as np
 import pandas as pd
 
 from aastk.db.schema import ANNOTATION_COLUMNS
@@ -177,8 +178,6 @@ def filter(fasta: str,
     else:
         plot_path = ensure_path(output, f'{prefix}_filtered.png', force=force)
 
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3)
-
     subset = fasta_subsample(fasta, output, 100, force=force)
 
     align_output = run_diamond_alignment(fasta, subset, None, threads, FILTER_BLAST_OUTPUT_COLUMNS, output, force, label='filter_align')
@@ -190,46 +189,20 @@ def filter(fasta: str,
     means = alignment_df.groupby('qseqid').mean(numeric_only=True)
     means.rename(columns={'nident': 'mean100_nident', 'length': 'mean100_length', 'qlen': 'mean100_qlen', 'unaligned_length': 'mean100_unaligned_length'}, inplace=True)
 
-    mean_avg_length = means.loc[:, 'mean100_length'].mean()
+    all_means = means.copy()
 
-    # first pass filter histogram
-    binwidth = 10
-    ax1.hist(means['mean100_length'], bins=range(round(min(means['mean100_length'])), round(max(means['mean100_length'])), binwidth))
-    ax1.axvline(x=(mean_avg_length + 150), color='black', linestyle='dashed', linewidth=1)
-    ax1.axvline(x=(mean_avg_length - 150), color='black', linestyle='dashed', linewidth=1)
-    ax1.set_xlabel('avg. alignment length')
-    ax1.set_title(label='First pass:\nmean avg. align. length\n+/- 150', fontdict={'fontsize': 10})
+    median_length, population_size = find_length_population(means['mean100_length'], 0.9)
 
-    count = 0
-    for qseqid in means.index:
-        avg_length = means.loc[qseqid, 'mean100_length']
-        avg_length_deviation = avg_length - mean_avg_length
-        if abs(avg_length_deviation) >= 150:
-            means.drop(qseqid, inplace=True)
-            count += 1
+    logger.info(f"First pass: main population of {population_size}/{len(means.index)} sequences, median avg. alignment length {median_length:.1f}")
 
-
-
-    remaining = len(means.index)
-    logger.info(f"First pass: dropped {count} sequences. Remaining sequences: {remaining}")
-
-    updated_mean_avg_length = means.loc[:, 'mean100_length'].mean()
-    updated_std_avg_length = means.loc[:, 'mean100_length'].std()
-    lower_bound = updated_mean_avg_length - 3 * updated_std_avg_length
-    upper_bound = updated_mean_avg_length + 3 * updated_std_avg_length
-
-    # second pass filter histogram
-    ax2.hist(means['mean100_length'], bins=range(round(min(means['mean100_length'])), round(max(means['mean100_length'])), binwidth))
-    ax2.axvline(x=lower_bound, color='black', linestyle='dashed', linewidth=1)
-    ax2.axvline(x=upper_bound, color='black', linestyle='dashed', linewidth=1)
-    ax2.set_xlabel('avg. alignment length')
-    ax2.set_title('Second pass:\nmean avg. align. length\n+/- 3 SD', fontdict={'fontsize': 10})
+    lower_bound = 0.8 * median_length
+    upper_bound = 1.2 * median_length
 
     count = 0
     for qseqid in means.index:
-        avg_length = means.loc[qseqid, 'mean100_length']
+        length_ratio = means.loc[qseqid, 'mean100_length'] / median_length
 
-        if avg_length < lower_bound or avg_length > upper_bound:
+        if length_ratio < 0.8 or length_ratio > 1.2:
             means.drop(qseqid, inplace=True)
             count += 1
 
@@ -239,18 +212,11 @@ def filter(fasta: str,
     penultimate_mean_avg_length = means.loc[:, 'mean100_length'].mean()
     boundary = 0.5 * penultimate_mean_avg_length
 
-    ax3.hist(means['mean100_unaligned_length'],
-             bins=range(round(min(means['mean100_unaligned_length'])), round(max(means['mean100_unaligned_length'])), binwidth))
-    ax3.axvline(x=boundary, color='black', linestyle='dashed', linewidth=1)
-    ax3.set_xlabel("avg. unaligned length")
-    ax3.set_title('Third pass:\nmean unaligned length >\n0.5 * mean align. length', fontdict={'fontsize': 10})
-
     count = 0
     for qseqid in means.index:
         mean_unaligned_length = means.loc[qseqid, 'mean100_unaligned_length']
-        boundary = 0.5 * penultimate_mean_avg_length
 
-        if abs(mean_unaligned_length) > boundary:
+        if mean_unaligned_length > boundary:
             means.drop(qseqid, inplace=True)
             count += 1
 
@@ -270,9 +236,28 @@ def filter(fasta: str,
                 sequences_written += 1
         logger.info(f"Retrieved {sequences_written} sequences to {output_path}")
 
-    plt.subplots_adjust(wspace=1.2)
-    #fig.suptitle('Distribution of sequences during filtering with cutoffs')
-    plt.savefig(plot_path, dpi=300)
+    lengths = all_means['mean100_length']
+    max_length = max(lengths.max(), upper_bound)
+    bins_in_window = max(1, round((upper_bound - lower_bound) / (max_length / 150)))
+    binwidth = (upper_bound - lower_bound) / bins_in_window
+    bins = lower_bound + binwidth * np.arange(-np.ceil(lower_bound / binwidth), np.ceil((max_length - lower_bound) / binwidth) + 2)
+
+    is_kept = lengths.index.isin(means.index)
+    total = count_fasta_sequences(fasta)
+
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.hist([lengths[is_kept], lengths[~is_kept]], bins=bins, stacked=True, color=['tab:blue', 'lightgrey'])
+    ax.axvline(x=lower_bound, color='black', linestyle='dashed', linewidth=1)
+    ax.axvline(x=upper_bound, color='black', linestyle='dashed', linewidth=1)
+    ax.set_yscale('symlog', linthresh=1)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+    ax.set_xlim(0, bins[-1])
+    ax.set_xlabel('mean alignment length (aa)')
+    ax.set_ylabel('sequences')
+    ax.set_title(f'{is_kept.sum()} of {total} sequences kept', fontsize=10)
+    fig.tight_layout()
+    fig.savefig(plot_path, dpi=300)
+    plt.close(fig)
 
     intermediate_results = {
         'subsample': subset,
@@ -281,6 +266,13 @@ def filter(fasta: str,
     }
 
     return output_path, intermediate_results
+
+def find_length_population(lengths: pd.Series, ratio: float):
+	sorted_lengths = np.sort(lengths.to_numpy())
+	upper = np.searchsorted(sorted_lengths, sorted_lengths / ratio ** 2, side='right')
+	counts = upper - np.arange(len(sorted_lengths))
+	start = int(np.argmax(counts))
+	return float(np.median(sorted_lengths[start:upper[start]])), int(counts[start])
 
 def is_blast_tab(file_path: str, n_columns: int, numeric_columns: list = None) -> bool:
 	with open(file_path, 'r') as file:
