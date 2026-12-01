@@ -243,6 +243,7 @@ def main():
                 db_path=args.db_path,
                 threads=args.threads,
                 sql=args.sql,
+                length_tolerance=args.length_tolerance,
                 force=args.force
             )
 

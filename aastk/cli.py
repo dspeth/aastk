@@ -225,6 +225,11 @@ def __length_bin_width(group, required=False):
     group.add_argument('--length_bin_width', type=int, default=50, required=required,
                        help='Bin width for amino acid sequence length plotting (default: 50)')
 
+def __length_tolerance(group, required=False):
+    group.add_argument('--length_tolerance', type=float, default=0.2, required=required,
+                       help='Keep sequences whose mean alignment length lies within (1 +/- tolerance) x median '
+                            'of the main length population (default: 0.2)')
+
 def __length_ymax(group, required=False):
     group.add_argument('--length_ymax', type=int, required=required,
                        help='Upper limit for sequence length plot y-axis (default: maximum length)')
@@ -566,6 +571,7 @@ def get_main_parser():
             __threads(grp)
             __sql(grp)
             __db_path(grp)
+            __length_tolerance(grp)
             __force(grp)
 
     with subparser(sub_parsers, 'casm_plot', 'Plot CASM .tsv output files') as parser:

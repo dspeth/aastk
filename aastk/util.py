@@ -166,6 +166,7 @@ def filter(fasta: str,
            threads: int,
            sql: bool = False,
            svg: bool = False,
+           length_tolerance: float = 0.2,
            force: bool = False):
     if sql and not db_path:
         raise ValueError('SQL mode requires db_path')
@@ -195,14 +196,16 @@ def filter(fasta: str,
 
     logger.info(f"First pass: main population of {population_size}/{len(means.index)} sequences, median avg. alignment length {median_length:.1f}")
 
-    lower_bound = 0.8 * median_length
-    upper_bound = 1.2 * median_length
+    lower_ratio = 1 - length_tolerance
+    upper_ratio = 1 + length_tolerance
+    lower_bound = lower_ratio * median_length
+    upper_bound = upper_ratio * median_length
 
     count = 0
     for qseqid in means.index:
         length_ratio = means.loc[qseqid, 'mean100_length'] / median_length
 
-        if length_ratio < 0.8 or length_ratio > 1.2:
+        if length_ratio < lower_ratio or length_ratio > upper_ratio:
             means.drop(qseqid, inplace=True)
             count += 1
 
@@ -245,7 +248,7 @@ def filter(fasta: str,
     is_kept = lengths.index.isin(means.index)
     total = count_fasta_sequences(fasta)
 
-    fig, ax = plt.subplots(figsize=(8, 4.5))
+    fig, ax = plt.subplots(figsize=(8, 5.2))
     ax.hist([lengths[is_kept], lengths[~is_kept]], bins=bins, stacked=True, color=['tab:blue', 'lightgrey'])
     ax.axvline(x=lower_bound, color='black', linestyle='dashed', linewidth=1)
     ax.axvline(x=upper_bound, color='black', linestyle='dashed', linewidth=1)
@@ -255,7 +258,12 @@ def filter(fasta: str,
     ax.set_xlabel('mean alignment length (aa)')
     ax.set_ylabel('sequences')
     ax.set_title(f'{is_kept.sum()} of {total} sequences kept', fontsize=10)
-    fig.tight_layout()
+    fig.text(0.01, 0.01,
+             f'1. median of densest 0.9 length window: {median_length:.0f} aa\n'
+             f'2. keep {lower_ratio:g}-{upper_ratio:g} x median: {lower_bound:.0f}-{upper_bound:.0f} aa (dashed lines)\n'
+             f'3. drop unaligned length > 0.5 x mean alignment length: > {boundary:.0f} aa',
+             fontsize=8, ha='left', va='bottom')
+    fig.tight_layout(rect=(0, 0.1, 1, 1))
     fig.savefig(plot_path, dpi=300)
     plt.close(fig)
 
