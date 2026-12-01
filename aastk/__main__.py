@@ -69,6 +69,7 @@ def main():
     from aastk.db.meta import meta, list_metadata, parse_query
     from aastk.db.export import export_fasta, export_by_metadata
     from aastk.db.gene_family import gene_family
+    from aastk.util import filter
 
     output_dir = getattr(args, 'output', getattr(args, 'output_dir', None))
     logger = logger_setup(silent=args.silent, output_dir=output_dir)
