@@ -50,7 +50,6 @@ Tracker = "https://github.com/dspeth/aastk/issues"
 aastk = "aastk.__main__:main"
 
 [tool.setuptools]
-packages = ["aastk"]
 include-package-data = true
 
 [tool.setuptools.packages.find]
