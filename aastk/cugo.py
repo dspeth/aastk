@@ -822,7 +822,7 @@ def cugo_yaml(context_path: str,
 
     positions = sorted(cont['position'].unique())
 
-    top_ids, _ = retrieve_top_annotations_per_position(cont, annotation_columns, positions, annotation_source)
+    top_ids, top_counts = retrieve_top_annotations_per_position(cont, annotation_columns, positions, annotation_source)
 
     unique_ids = {annotation_id for rank in top_ids for annotation_id in rank
                   if annotation_id is not None and not pd.isna(annotation_id)}
