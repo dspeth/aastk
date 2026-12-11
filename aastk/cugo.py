@@ -615,7 +615,8 @@ def cugo_plot(context_path: str,
               length_ymax: int = None,
               tmh_max: int = None,
               svg: bool = False,
-              force: bool = False
+              force: bool = False,
+              db_path: str = None
               ):
     """
     Generate plots for genomic context analysis: annotation distribution, protein size, and TMH counts.
@@ -636,6 +637,7 @@ def cugo_plot(context_path: str,
         tmh_max: Y-axis upper limit for TMH plots
         svg: Generate plot in SVG format
         force: Whether to overwrite existing files
+        db_path: Path to SQLite database; if it exists, the top annotations YAML is written for the same window
     """
     if f'{annotation_source}_ID' not in ANNOTATION_COLUMNS:
         raise ValueError('Invalid annotation source. Please select one of the following: COG, KEGG, Pfam')
@@ -836,7 +838,9 @@ def cugo_yaml(context_path: str,
                 continue
             if pd.isna(annotation_id):
                 annotation_id = 'NA'
-            position_annotations[annotation_id] = definitions.get(annotation_id, '')
+            count = int(top_counts[rank][pos_idx])
+            definition = definitions.get(annotation_id)
+            position_annotations[annotation_id] = f"{definition} | n={count}" if definition else f"n={count}"
         top_annotations[int(pos)] = position_annotations
 
     with open(top_annotations_path, 'w') as f:

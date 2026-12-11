@@ -1,6 +1,7 @@
 import logging
 import shutil
 import subprocess
+from functools import partial
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
@@ -14,6 +15,7 @@ from aastk.db.sources.taxonomy import parse_taxonomy_file
 from aastk.db.sources.culture_collection import parse_culture_collection_file
 from aastk.db.sources.environment import parse_environment_file
 from aastk.db.sources.cog_definitions import parse_cog_definitions_file
+from aastk.db.sources.kegg_definitions import parse_kegg_definitions_file
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,23 @@ def _insert_environment_data(conn, env_path: str, columns: list, label: str):
         conn.commit()
         logger.info(f"Inserted {label} environment data for {len(env_data)} genomes")
 
+def _check_input_files(inputs: list):
+    for enabled, flag, path_flag, path, parser in inputs:
+        if not enabled:
+            continue
+        if not path:
+            raise ValueError(f'{flag} is True. {path_flag} must be provided.')
+        if not Path(path).exists():
+            raise FileNotFoundError(f'{path_flag} does not exist: {path}')
+        if parser is not None:
+            try:
+                parsed = parser(path)
+            except Exception as e:
+                raise ValueError(f'{path_flag} could not be parsed ({path}): {e}') from e
+            if not parsed:
+                raise ValueError(f'{path_flag} contains no usable entries: {path}')
+            logger.info(f"Checked {path_flag}: {len(parsed)} entries")
+
 def database(chunk_dir: str = None,
              tmhmm_tar_path: str = None,
              taxonomy_path: str = None,
@@ -40,6 +59,7 @@ def database(chunk_dir: str = None,
              high_level_environment_path: str = None,
              low_level_environment_path: str = None,
              cog_definitions_path: str = None,
+             kegg_definitions_path: str = None,
              db_version: str = None,
              output: str = None,
              anvio: bool = False,
@@ -49,6 +69,8 @@ def database(chunk_dir: str = None,
              environmental_data: bool = False,
              cog_definitions: bool = False,
              cog_counts: bool = False,
+             kegg_definitions: bool = False,
+             kegg_counts: bool = False,
              all_sources: bool = False,
              threads: int = 1,
              force: bool = False):
@@ -62,6 +84,7 @@ def database(chunk_dir: str = None,
                 ('--high_level_environment_path', high_level_environment_path),
                 ('--low_level_environment_path', low_level_environment_path),
                 ('--cog_definitions_path', cog_definitions_path),
+                ('--kegg_definitions_path', kegg_definitions_path),
             ] if not path
         ]
         if missing:
@@ -74,6 +97,25 @@ def database(chunk_dir: str = None,
         environmental_data = True
         cog_definitions = True
         cog_counts = True
+        kegg_definitions = True
+        kegg_counts = True
+
+    logger.info("Checking input files...")
+    _check_input_files([
+        (anvio, '--anvio', '--chunk_dir', chunk_dir, None),
+        (tmhmm, '--tmhmm', '--tmhmm_tar_path', tmhmm_tar_path, None),
+        (taxonomy, '--taxonomy', '--taxonomy_path', taxonomy_path, parse_taxonomy_file),
+        (culture_collection, '--culture_collection', '--culture_collection_path', culture_collection_path,
+         parse_culture_collection_file),
+        (environmental_data, '--environmental_data', '--high_level_environment_path', high_level_environment_path,
+         partial(parse_environment_file, columns=HIGH_LEVEL_ENV_COLUMNS)),
+        (environmental_data, '--environmental_data', '--low_level_environment_path', low_level_environment_path,
+         partial(parse_environment_file, columns=LOW_LEVEL_ENV_COLUMNS)),
+        (cog_definitions, '--cog_definitions', '--cog_definitions_path', cog_definitions_path,
+         parse_cog_definitions_file),
+        (kegg_definitions, '--kegg_definitions', '--kegg_definitions_path', kegg_definitions_path,
+         parse_kegg_definitions_file),
+    ])
 
     output_dir = Path(output) if output else Path('.')
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -220,6 +262,43 @@ def database(chunk_dir: str = None,
         conn.commit()
         n_cogs = conn.execute("SELECT COUNT(*) FROM cog_data WHERE COG_count > 0").fetchone()[0]
         logger.info(f"Inserted protein counts for {n_cogs} COGs")
+
+    if kegg_definitions:
+        if not kegg_definitions_path:
+            raise ValueError('--kegg_definitions is True. --kegg_definitions_path must be provided.')
+        else:
+            logger.info("Processing KEGG definitions...")
+            kegg_def_data = parse_kegg_definitions_file(kegg_definitions_path)
+            if kegg_def_data:
+                conn.executemany("""
+                    INSERT INTO kegg_data (KEGG_ID, KEGG_definition)
+                    VALUES (?, ?)
+                    ON CONFLICT(KEGG_ID) DO UPDATE SET
+                        KEGG_definition = excluded.KEGG_definition
+                """, kegg_def_data)
+                conn.commit()
+                logger.info(f"Inserted KEGG definitions for {len(kegg_def_data)} KOs")
+
+    if kegg_counts:
+        logger.info("Counting proteins per KO...")
+        conn.execute("UPDATE kegg_data SET KEGG_count = 0")
+        conn.execute("""
+            INSERT INTO kegg_data (KEGG_ID, KEGG_count)
+            SELECT KEGG_ID, COUNT(*)
+            FROM protein_data
+            WHERE KEGG_ID IS NOT NULL AND KEGG_ID != 'NA'
+            GROUP BY KEGG_ID
+            ON CONFLICT(KEGG_ID) DO UPDATE SET
+                KEGG_count = excluded.KEGG_count
+        """)
+        conn.commit()
+        n_kos = conn.execute("SELECT COUNT(*) FROM kegg_data WHERE KEGG_count > 0").fetchone()[0]
+        logger.info(f"Inserted protein counts for {n_kos} KOs")
+
+    logger.info("Optimizing database with VACUUM...")
+    conn.execute("VACUUM")
+    conn.commit()
+    logger.info("VACUUM complete")
 
     conn.close()
 
