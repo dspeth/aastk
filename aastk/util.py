@@ -111,17 +111,17 @@ def fasta_subsample(fasta: str,
 					subset_size: int,
 					force: bool = False):
 	"""
-    Randomly selects subset of pre-defined size from input fasta.
+	Randomly selects subset of pre-defined size from input fasta.
 
-    Args:
-        fasta (str): Input fasta file (in most cases homologous dataset as output by PASR)
-        output_dir (str): Output directory
-        subset_size (int): Number of sequences randomly selected from input fasta
-        force (bool): If set, existing files will be overwritten
+	Args:
+		fasta (str): Input fasta file (in most cases homologous dataset as output by PASR)
+		output_dir (str): Output directory
+		subset_size (int): Number of sequences randomly selected from input fasta
+		force (bool): If set, existing files will be overwritten
 
-    Returns:
-        output_path: Path to output subset fasta file
-    """
+	Returns:
+		output_path: Path to output subset fasta file
+	"""
 	# ===============================
 	# Output file path setup
 	# ===============================
@@ -161,119 +161,119 @@ def fasta_subsample(fasta: str,
 	return output_path
 
 def filter(fasta: str,
-           db_path: str,
-           output: str,
-           threads: int,
-           sql: bool = False,
-           svg: bool = False,
-           length_tolerance: float = 0.2,
-           force: bool = False):
-    if sql and not db_path:
-        raise ValueError('SQL mode requires db_path')
+		   db_path: str,
+		   output: str,
+		   threads: int,
+		   sql: bool = False,
+		   svg: bool = False,
+		   length_tolerance: float = 0.2,
+		   force: bool = False):
+	if sql and not db_path:
+		raise ValueError('SQL mode requires db_path')
 
-    prefix = determine_dataset_name(fasta, '.', 0)
-    output_path = ensure_path(output, f'{prefix}_filtered.faa', force=force)
+	prefix = determine_dataset_name(fasta, '.', 0)
+	output_path = ensure_path(output, f'{prefix}_filtered.faa', force=force)
 
-    if svg:
-        plot_path = ensure_path(output, f'{prefix}_filtered.svg', force=force)
-    else:
-        plot_path = ensure_path(output, f'{prefix}_filtered.png', force=force)
+	if svg:
+		plot_path = ensure_path(output, f'{prefix}_filtered.svg', force=force)
+	else:
+		plot_path = ensure_path(output, f'{prefix}_filtered.png', force=force)
 
-    subset = fasta_subsample(fasta, output, 100, force=force)
+	subset = fasta_subsample(fasta, output, 100, force=force)
 
-    align_output = run_diamond_alignment(fasta, subset, None, threads, FILTER_BLAST_OUTPUT_COLUMNS, output, force, label='filter_align')
+	align_output = run_diamond_alignment(fasta, subset, None, threads, FILTER_BLAST_OUTPUT_COLUMNS, output, force, label='filter_align')
 
-    alignment_df = pd.read_csv(align_output, sep='\t', names=FILTER_BLAST_OUTPUT_COLUMNS)
+	alignment_df = pd.read_csv(align_output, sep='\t', names=FILTER_BLAST_OUTPUT_COLUMNS)
 
-    alignment_df['unaligned_length'] = alignment_df['qlen'] - alignment_df['length']
+	alignment_df['unaligned_length'] = alignment_df['qlen'] - alignment_df['length']
 
-    means = alignment_df.groupby('qseqid').mean(numeric_only=True)
-    means.rename(columns={'nident': 'mean100_nident', 'length': 'mean100_length', 'qlen': 'mean100_qlen', 'unaligned_length': 'mean100_unaligned_length'}, inplace=True)
+	means = alignment_df.groupby('qseqid').mean(numeric_only=True)
+	means.rename(columns={'nident': 'mean100_nident', 'length': 'mean100_length', 'qlen': 'mean100_qlen', 'unaligned_length': 'mean100_unaligned_length'}, inplace=True)
 
-    all_means = means.copy()
+	all_means = means.copy()
 
-    median_length, population_size = find_length_population(means['mean100_length'], 0.9)
+	median_length, population_size = find_length_population(means['mean100_length'], 0.9)
 
-    logger.info(f"First pass: main population of {population_size}/{len(means.index)} sequences, median avg. alignment length {median_length:.1f}")
+	logger.info(f"First pass: main population of {population_size}/{len(means.index)} sequences, median avg. alignment length {median_length:.1f}")
 
-    lower_ratio = 1 - length_tolerance
-    upper_ratio = 1 + length_tolerance
-    lower_bound = lower_ratio * median_length
-    upper_bound = upper_ratio * median_length
+	lower_ratio = 1 - length_tolerance
+	upper_ratio = 1 + length_tolerance
+	lower_bound = lower_ratio * median_length
+	upper_bound = upper_ratio * median_length
 
-    count = 0
-    for qseqid in means.index:
-        length_ratio = means.loc[qseqid, 'mean100_length'] / median_length
+	count = 0
+	for qseqid in means.index:
+		length_ratio = means.loc[qseqid, 'mean100_length'] / median_length
 
-        if length_ratio < lower_ratio or length_ratio > upper_ratio:
-            means.drop(qseqid, inplace=True)
-            count += 1
+		if length_ratio < lower_ratio or length_ratio > upper_ratio:
+			means.drop(qseqid, inplace=True)
+			count += 1
 
-    remaining = len(means.index)
-    logger.info(f"Second pass: dropped {count} sequences. Remaining sequences: {remaining}")
+	remaining = len(means.index)
+	logger.info(f"Second pass: dropped {count} sequences. Remaining sequences: {remaining}")
 
-    penultimate_mean_avg_length = means.loc[:, 'mean100_length'].mean()
-    boundary = 0.5 * penultimate_mean_avg_length
+	penultimate_mean_avg_length = means.loc[:, 'mean100_length'].mean()
+	boundary = 0.5 * penultimate_mean_avg_length
 
-    count = 0
-    for qseqid in means.index:
-        mean_unaligned_length = means.loc[qseqid, 'mean100_unaligned_length']
+	count = 0
+	for qseqid in means.index:
+		mean_unaligned_length = means.loc[qseqid, 'mean100_unaligned_length']
 
-        if mean_unaligned_length > boundary:
-            means.drop(qseqid, inplace=True)
-            count += 1
+		if mean_unaligned_length > boundary:
+			means.drop(qseqid, inplace=True)
+			count += 1
 
-    remaining = len(means.index)
-    logger.info(f"Third pass: dropped {count} sequences. Remaining sequences: {remaining}")
+	remaining = len(means.index)
+	logger.info(f"Third pass: dropped {count} sequences. Remaining sequences: {remaining}")
 
-    seq_ids = means.index.dropna().unique().tolist()
-    seq_ids = [str(seq_id) for seq_id in seq_ids]
+	seq_ids = means.index.dropna().unique().tolist()
+	seq_ids = [str(seq_id) for seq_id in seq_ids]
 
-    if sql:
-        _ = retrieve_sequences_from_db(seq_ids, output_path, db_path)
-    else:
-        sequences_written = 0
-        with open(output_path, 'w') as f:
-            for header, sequence in write_fa_matches(fasta, seq_ids):
-                f.write(f"{header}\n{sequence}\n")
-                sequences_written += 1
-        logger.info(f"Retrieved {sequences_written} sequences to {output_path}")
+	if sql:
+		_ = retrieve_sequences_from_db(seq_ids, output_path, db_path)
+	else:
+		sequences_written = 0
+		with open(output_path, 'w') as f:
+			for header, sequence in write_fa_matches(fasta, seq_ids):
+				f.write(f"{header}\n{sequence}\n")
+				sequences_written += 1
+		logger.info(f"Retrieved {sequences_written} sequences to {output_path}")
 
-    lengths = all_means['mean100_length']
-    max_length = max(lengths.max(), upper_bound)
-    bins_in_window = max(1, round((upper_bound - lower_bound) / (max_length / 150)))
-    binwidth = (upper_bound - lower_bound) / bins_in_window
-    bins = lower_bound + binwidth * np.arange(-np.ceil(lower_bound / binwidth), np.ceil((max_length - lower_bound) / binwidth) + 2)
+	lengths = all_means['mean100_length']
+	max_length = max(lengths.max(), upper_bound)
+	bins_in_window = max(1, round((upper_bound - lower_bound) / (max_length / 150)))
+	binwidth = (upper_bound - lower_bound) / bins_in_window
+	bins = lower_bound + binwidth * np.arange(-np.ceil(lower_bound / binwidth), np.ceil((max_length - lower_bound) / binwidth) + 2)
 
-    is_kept = lengths.index.isin(means.index)
-    total = count_fasta_sequences(fasta)
+	is_kept = lengths.index.isin(means.index)
+	total = count_fasta_sequences(fasta)
 
-    fig, ax = plt.subplots(figsize=(8, 5.2))
-    ax.hist([lengths[is_kept], lengths[~is_kept]], bins=bins, stacked=True, color=['tab:blue', 'lightgrey'])
-    ax.axvline(x=lower_bound, color='black', linestyle='dashed', linewidth=1)
-    ax.axvline(x=upper_bound, color='black', linestyle='dashed', linewidth=1)
-    ax.set_yscale('symlog', linthresh=1)
-    ax.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
-    ax.set_xlim(0, bins[-1])
-    ax.set_xlabel('mean alignment length (aa)')
-    ax.set_ylabel('sequences')
-    ax.set_title(f'{is_kept.sum()} of {total} sequences kept', fontsize=10)
-    fig.text(0.01, 0.01,
-             f'1. median of densest 0.9 length window: {median_length:.0f} aa\n'
-             f'2. keep {lower_ratio:g}-{upper_ratio:g} x median: {lower_bound:.0f}-{upper_bound:.0f} aa (dashed lines)\n'
-             f'3. drop unaligned length > 0.5 x mean alignment length: > {boundary:.0f} aa',
-             fontsize=8, ha='left', va='bottom')
-    fig.tight_layout(rect=(0, 0.1, 1, 1))
-    fig.savefig(plot_path, dpi=300)
-    plt.close(fig)
+	fig, ax = plt.subplots(figsize=(8, 5.2))
+	ax.hist([lengths[is_kept], lengths[~is_kept]], bins=bins, stacked=True, color=['tab:blue', 'lightgrey'])
+	ax.axvline(x=lower_bound, color='black', linestyle='dashed', linewidth=1)
+	ax.axvline(x=upper_bound, color='black', linestyle='dashed', linewidth=1)
+	ax.set_yscale('symlog', linthresh=1)
+	ax.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+	ax.set_xlim(0, bins[-1])
+	ax.set_xlabel('mean alignment length (aa)')
+	ax.set_ylabel('sequences')
+	ax.set_title(f'{is_kept.sum()} of {total} sequences kept', fontsize=10)
+	fig.text(0.01, 0.01,
+			 f'1. median of densest 0.9 length window: {median_length:.0f} aa\n'
+			 f'2. keep {lower_ratio:g}-{upper_ratio:g} x median: {lower_bound:.0f}-{upper_bound:.0f} aa (dashed lines)\n'
+			 f'3. drop unaligned length > 0.5 x mean alignment length: > {boundary:.0f} aa',
+			 fontsize=8, ha='left', va='bottom')
+	fig.tight_layout(rect=(0, 0.1, 1, 1))
+	fig.savefig(plot_path, dpi=300)
+	plt.close(fig)
 
-    intermediate_results = {
-        'subsample': subset,
-        'diamond_db': f"{align_output}_dmnd.dmnd",
-        'align_output': align_output,
-    }
+	intermediate_results = {
+		'subsample': subset,
+		'diamond_db': f"{align_output}_dmnd.dmnd",
+		'align_output': align_output,
+	}
 
-    return output_path, intermediate_results
+	return output_path, intermediate_results
 
 def find_length_population(lengths: pd.Series, ratio: float):
 	sorted_lengths = np.sort(lengths.to_numpy())
@@ -491,23 +491,23 @@ def run_diamond_alignment(fasta: str,
 						  force: bool = False,
 						  label: str = 'align'):
 	"""
-    Run DIAMOND makedb and blastp to align a full FASTA file to a subset.
+	Run DIAMOND makedb and blastp to align a full FASTA file to a subset.
 
-    Output files are named after the subset if its name extends the query name
-    (e.g. X_subsample1000_align), otherwise after both (e.g. X_vs_S_align).
+	Output files are named after the subset if its name extends the query name
+	(e.g. X_subsample1000_align), otherwise after both (e.g. X_vs_S_align).
 
-    Args:
-        fasta (str): Path to the full input FASTA file (query)
-        align_subset (str): Path to the subset FASTA file to use as the DIAMOND database (reference)
-        subset_size (int): Number of target sequences
-        threads (int): Number of threads to use
-        output (str): Output directory
-        force (bool): If set, existing files will be overwritten
-        label (str): Suffix marking the alignment output (default: 'align')
+	Args:
+		fasta (str): Path to the full input FASTA file (query)
+		align_subset (str): Path to the subset FASTA file to use as the DIAMOND database (reference)
+		subset_size (int): Number of target sequences
+		threads (int): Number of threads to use
+		output (str): Output directory
+		force (bool): If set, existing files will be overwritten
+		label (str): Suffix marking the alignment output (default: 'align')
 
-    Returns:
-        align_output (str): Path to Blast Tabular Output file for the alignment
-    """
+	Returns:
+		align_output (str): Path to Blast Tabular Output file for the alignment
+	"""
 	check_dependency_availability('diamond')
 
 	if Path(fasta).is_file():
