@@ -606,6 +606,9 @@ def get_main_parser():
             __svg(grp)
             __large(grp)
 
+    with subparser(sub_parsers, 'conserved', 'CONSERVED: amino acid conservation and sequence coverage across reference protein positions') as parser:
+        pass
+
     with subparser(sub_parsers, 'casm_select', 'Pick CASM clusters to generate .faa file for further analysis') as parser:
         with arg_group(parser, 'Required arguments') as grp:
             __cluster_path(grp, required=True)

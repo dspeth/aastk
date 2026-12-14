@@ -19,6 +19,7 @@ def print_help():
                       Runs the subcommands: build, search, get_hit_seqs, max_score, bsr, and pasr_plot
     casm           Cluster and visualize a complex dataset of proteins (eg. a superfamily)
                       Runs the subcommands: matrix, cluster, and casm_plot
+    conserved      Analyze amino acid conservation and coverage across reference protein positions
     cugo           Retrieve, calculate, and visualise consensus genomic context of protein data sets
                       Runs the subcommands: context, cugo_plot
     meta           Retrieve protein metadata from AASTK SQLite database
@@ -64,6 +65,7 @@ def main():
     from aastk.pasr import pasr_plot, pasr_select, pasr
     from aastk.cugo import cugo, cugo_plot, cugo_select
     from aastk.casm import casm, casm_plot, casm_select
+    from aastk.conserved import conserved
     from aastk.db.build import database
     from aastk.db.check import database_check
     from aastk.db.meta import meta, list_metadata, parse_query
@@ -278,6 +280,9 @@ def main():
                 show_cluster_numbers=args.show,
                 large=args.large
             )
+
+        elif args.subparser_name == 'conserved':
+            conserved()
 
         elif args.subparser_name == 'casm_select':
             casm_select(
