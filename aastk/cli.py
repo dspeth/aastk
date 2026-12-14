@@ -262,6 +262,9 @@ def __metadata_query(group, required=False):
                             '(repeatable; repeating the same column ORs its values, different columns are ANDed). '
                             'Run "aastk list_metadata" to view available columns.')
 
+def __motif_positions(group, required=False):
+    group.add_argument('--motif_positions', type=str, required=required,
+                       help='Path to file containing motif positions and reference amino acids')
 
 def __no_cluster(group, required=False):
     group.add_argument('-n', '--no_cluster', type=int, required=required,
@@ -290,6 +293,10 @@ def __position(group, required=False):
 def __query(group, required=False):
     group.add_argument('-q', '--query', type=str, default=None, required=required,
                        help='Path to DIAMOND query FASTA file')
+
+def __reference_fasta(group, required=False):
+    group.add_argument('--reference_fasta', type=str, required=required,
+                       help='Path to reference FASTA file containing one protein sequence')
 
 def __seed(group, required=False):
     group.add_argument('-s', '--seed', type=str, default=None, required=required,
@@ -620,6 +627,17 @@ def get_main_parser():
 
     with subparser(sub_parsers, 'list_metadata', 'Display avaiilable metadata categories') as parser:
         pass
+
+    with subparser(sub_parsers, 'motif_search', 'Identify amino acid variants at known functional positions') as parser:
+        with arg_group(parser, 'Required arguments') as grp:
+            __fasta(grp, required=True)
+            __reference_fasta(grp, required=True)
+            __motif_positions(grp, required=True)
+        with arg_group(parser, 'Optional') as grp:
+            __output(grp)
+            __threads(grp)
+            __force(grp)
+            __keep(grp)
 
     with subparser(sub_parsers, 'export_fasta', 'Create FASTA file containing all GlobDB protein sequences') as parser:
         with arg_group(parser, 'Required arguments') as grp:

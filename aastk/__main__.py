@@ -22,6 +22,7 @@ def print_help():
     cugo           Retrieve, calculate, and visualise consensus genomic context of protein data sets
                       Runs the subcommands: context, cugo_plot
     meta           Retrieve protein metadata from AASTK SQLite database
+    motif_search   Identify amino acid variants at known functional positions
 
   Helper tools:
     pasr_select    Select target sequences from pasr run based on bsr and score cutoffs
@@ -64,6 +65,7 @@ def main():
     from aastk.pasr import pasr_plot, pasr_select, pasr
     from aastk.cugo import cugo, cugo_plot, cugo_select
     from aastk.casm import casm, casm_plot, casm_select
+    from aastk.motif_search import motif_search
     from aastk.db.build import database
     from aastk.db.check import database_check
     from aastk.db.meta import meta, list_metadata, parse_query
@@ -293,6 +295,17 @@ def main():
 
         elif args.subparser_name == 'list_metadata':
             list_metadata()
+
+        elif args.subparser_name == 'motif_search':
+            motif_search(
+                fasta=args.fasta,
+                reference_fasta=args.reference_fasta,
+                positions=args.motif_positions,
+                output=args.output,
+                threads=args.threads,
+                force=args.force,
+                keep=args.keep
+            )
 
         elif args.subparser_name == 'export_fasta':
             export_fasta(
