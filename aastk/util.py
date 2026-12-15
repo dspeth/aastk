@@ -406,6 +406,35 @@ def is_pasr_threshold_yaml(file_path: str) -> bool:
 		return False
 	return isinstance(data, dict) and 'max_score_min' in data and 'max_score_max' in data
 
+def map_reference_positions(query_aligned: str,
+                            reference_aligned: str,
+                            reference_start: int) -> dict:
+    """
+    Map amino acids to reference positions.
+
+    Args:
+        query_aligned (str): aligned query
+        reference_aligned (str): aligned reference
+        reference_start (int): reference start (1-based)
+
+    Returns:
+        mapping (dict): reference positions and query residues
+    """
+    mapping = {}
+    reference_position = reference_start
+
+    if len(query_aligned) != len(reference_aligned):
+        raise ValueError("Aligned sequences must have equal length.")
+
+    for query_aa, reference_aa in zip(query_aligned, reference_aligned):
+        if reference_aa == "-":
+            continue
+
+        mapping[reference_position] = query_aa
+        reference_position += 1
+
+    return mapping
+
 def parse_protein_identifier(id: str):
 	"""
 	Parse protein identifier to retrieve genome identifier

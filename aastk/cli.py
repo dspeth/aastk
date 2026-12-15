@@ -264,7 +264,7 @@ def __metadata_query(group, required=False):
 
 def __motif_positions(group, required=False):
     group.add_argument('--motif_positions', type=str, required=required,
-                       help='Path to file containing motif positions and reference amino acids')
+                       help='Path to file containing motif positions and reference amino acids (e.g. A2, one per line)')
 
 def __no_cluster(group, required=False):
     group.add_argument('-n', '--no_cluster', type=int, required=required,

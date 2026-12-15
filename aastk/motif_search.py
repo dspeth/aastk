@@ -9,14 +9,24 @@ from aastk.util import (
     read_fasta_to_dict,
     run_diamond_alignment,
     ensure_path,
-    determine_dataset_name
+    determine_dataset_name,
+    map_reference_positions
 )
 
 logger = logging.getLogger(__name__)
 
 
-def motif_positions(positions_file, reference_seq):
-    """Read and validate motif positions and reference amino acids."""
+def motif_positions(positions_file: str, reference_seq: str) -> list:
+    """
+    Read and validate motif positions.
+
+    Args:
+        positions_file (str): motif positions file
+        reference_seq (str): reference sequence
+
+    Returns:
+        position_list (list): validated reference positions
+    """
     position_list = []
 
     with open(positions_file) as file:
@@ -54,27 +64,17 @@ def motif_positions(positions_file, reference_seq):
     return position_list
 
 
-def map_reference_positions(query_aligned, reference_aligned,
-                            reference_start):
-    """Map aligned amino acids to reference positions."""
-    mapping = {}
-    reference_position = reference_start
+def extract_motif_variants(mapping: dict, positions: list) -> dict:
+    """
+    Extract amino acids at motif positions.
 
-    if len(query_aligned) != len(reference_aligned):
-        raise ValueError("Aligned sequences must have equal length.")
+    Args:
+        mapping (dict): mapped reference positions
+        positions (list): motif positions
 
-    for query_aa, reference_aa in zip(query_aligned, reference_aligned):
-        if reference_aa == "-":
-            continue
-
-        mapping[reference_position] = query_aa
-        reference_position += 1
-
-    return mapping
-
-
-def extract_motif_variants(mapping, positions):
-    """Extract amino acids at selected reference positions."""
+    Returns:
+        variants (dict): amino acids at motif positions
+    """
     variants = {}
 
     for position in positions:
@@ -83,8 +83,17 @@ def extract_motif_variants(mapping, positions):
     return variants
 
 
-def count_motif_variants(all_variants, positions):
-    """Count amino acid variants at selected reference positions."""
+def count_motif_variants(all_variants, positions: list) -> dict:
+    """
+    Count amino acid variants at motif positions.
+
+    Args:
+        all_variants: motif variants of all proteins
+        positions (list): motif positions
+
+    Returns:
+        counts (dict): variant counts per position
+    """
     counts = {}
 
     for position in positions:
@@ -95,8 +104,20 @@ def count_motif_variants(all_variants, positions):
     return counts
 
 
-def motif_table(counts, reference_seq, total_sequences):
-    """Calculate amino acid frequencies and coverage."""
+def motif_table(counts: dict,
+                reference_seq: str,
+                total_sequences: int) -> pd.DataFrame:
+    """
+    Calculate variant frequencies and coverage.
+
+    Args:
+        counts (dict): variant counts per position
+        reference_seq (str): reference sequence
+        total_sequences (int): number of input sequences
+
+    Returns:
+        pd.DataFrame: variant frequencies and coverage
+    """
     rows = []
 
     for position, variants in counts.items():
@@ -123,11 +144,32 @@ def motif_table(counts, reference_seq, total_sequences):
     return pd.DataFrame(rows)
 
 
-def motif_search(fasta, reference_fasta, positions, output=None,
-                 threads=1, force=False, keep=False):
-    """Identify amino acid variants at known functional positions."""
+def motif_search(fasta: str,
+                 reference_fasta: str,
+                 positions: str,
+                 output: str = None,
+                 threads: int = 1,
+                 force: bool = False,
+                 keep: bool = False) -> pd.DataFrame:
+    """
+    Identify amino acid variants at functional positions.
 
-    # Read and validate reference sequence
+    Args:
+        fasta (str): input FASTA file
+        reference_fasta (str): reference FASTA file
+        positions (str): motif positions file
+        output (str): output directory
+        threads (int): number of threads
+        force (bool): overwrite existing files
+        keep (bool): keep intermediate files
+
+    Returns:
+        table (pd.DataFrame): variant frequencies and coverage
+    """
+
+    # =====================================
+    # Reference and motif position validation
+    # =====================================
     if count_fasta_sequences(reference_fasta) != 1:
         raise ValueError(
             "Reference FASTA must contain exactly one sequence."
@@ -142,7 +184,9 @@ def motif_search(fasta, reference_fasta, positions, output=None,
 
     positions = motif_positions(positions, reference_seq)
 
+    # ===============================
     # Read dataset protein IDs
+    # ===============================
     total_sequences = count_fasta_sequences(fasta)
 
     if total_sequences == 0:
@@ -161,7 +205,9 @@ def motif_search(fasta, reference_fasta, positions, output=None,
     logger.info(f"Input sequences: {total_sequences}")
     logger.info(f"Motif positions: {positions}")
 
-    # Prepare output paths
+    # ===============================
+    # Output file path setup
+    # ===============================
     variants_path = ensure_path(
         output, f"{prefix}_motif_variants.tsv", force=force
     )
@@ -174,7 +220,9 @@ def motif_search(fasta, reference_fasta, positions, output=None,
         output, f"{prefix}_motif_combinations.tsv", force=force
     )
 
-    # Align dataset against reference
+    # ===============================
+    # DIAMOND alignment
+    # ===============================
     alignment_file = run_diamond_alignment(
         fasta=fasta,
         align_subset=reference_fasta,
@@ -191,7 +239,9 @@ def motif_search(fasta, reference_fasta, positions, output=None,
         force=force
     )
 
-    # Initialize motif variants for all proteins
+    # ===============================
+    # Initialize motif variants
+    # ===============================
     protein_variants = {
         protein_id: extract_motif_variants({}, positions)
         for protein_id in protein_ids
@@ -199,7 +249,9 @@ def motif_search(fasta, reference_fasta, positions, output=None,
 
     best_scores = {}
 
-    # Read alignments and extract motif variants
+    # =====================================
+    # Reference mapping and variant extraction
+    # =====================================
     with open(alignment_file) as file:
         for line in file:
             query_id, sstart, query_aligned, reference_aligned, score = (
@@ -233,12 +285,16 @@ def motif_search(fasta, reference_fasta, positions, output=None,
         f"Unaligned sequences: {total_sequences - len(best_scores)}"
     )
 
+    # ===============================
     # Count amino acid variants
+    # ===============================
     counts = count_motif_variants(
         protein_variants.values(), positions
     )
 
+    # ===============================
     # Create per-protein motif table
+    # ===============================
     variants_df = pd.DataFrame.from_dict(
         protein_variants,
         orient="index"
@@ -251,7 +307,6 @@ def motif_search(fasta, reference_fasta, positions, output=None,
 
     variants_df.index.name = "protein_id"
 
-    # Create motif strings
     variants_df["motif"] = [
         "".join(
             "?" if variants[position] == "not_covered"
@@ -263,7 +318,9 @@ def motif_search(fasta, reference_fasta, positions, output=None,
 
     variants_df.to_csv(variants_path, sep="\t")
 
-    # Calculate and save amino acid frequencies
+    # ===============================
+    # Variant frequencies and coverage
+    # ===============================
     table = motif_table(counts, reference_seq, total_sequences)
 
     table.to_csv(
@@ -273,7 +330,9 @@ def motif_search(fasta, reference_fasta, positions, output=None,
         float_format="%.4f"
     )
 
-    # Count complete motif combinations
+    # ===============================
+    # Motif combination frequencies
+    # ===============================
     motif_counts = Counter(variants_df["motif"])
 
     combinations_df = pd.DataFrame(
@@ -292,7 +351,9 @@ def motif_search(fasta, reference_fasta, positions, output=None,
         float_format="%.4f"
     )
 
-    # Remove intermediate DIAMOND files
+    # ===============================
+    # Remove intermediate files
+    # ===============================
     if not keep:
         Path(alignment_file).unlink(missing_ok=True)
         Path(f"{alignment_file}_dmnd.dmnd").unlink(missing_ok=True)
