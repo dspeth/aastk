@@ -23,7 +23,7 @@ def print_help():
                       Runs the subcommands: context, cugo_plot
     meta           Retrieve protein metadata from AASTK SQLite database
     network        Build an annotation co-occurrence network from CUGO units in the AASTK SQLite database
-    cugo_units     Merge COG/KEGG/Pfam network modules and locate their instances (genomic units) in the genomes
+    cugo_units     Partition COG/KEGG/Pfam network modules into genomic units using gene order and length
 
   Helper tools:
     pasr_select    Select target sequences from pasr run based on bsr and score cutoffs
@@ -376,6 +376,8 @@ def main():
                 merge_min_overlap=args.merge_min_overlap,
                 max_gap=args.max_gap,
                 min_instance_members=args.min_instance_members,
+                unit_min_weight=args.unit_min_weight,
+                min_occupancy=args.min_occupancy,
                 threads=args.threads,
                 force=args.force
             )

@@ -321,6 +321,11 @@ def __min_instance_members(group, required=False):
     group.add_argument('--min_instance_members', type=int, default=2, required=required,
                        help='Minimum number of distinct module members for a module instance (default: 2)')
 
+def __min_occupancy(group, required=False):
+    group.add_argument('--min_occupancy', type=float, default=0.5, required=required,
+                       help='Minimum fraction of complete unit instances holding a gene at a reference position for '
+                            'that position to be part of the unit (default: 0.5)')
+
 def __min_weight_high(group, required=False):
     group.add_argument('--min_weight_high', type=float, default=0.0, required=required,
                        help='Minimum weight_high (larger of the two co-occurrence fractions) '
@@ -475,6 +480,11 @@ def __tmhmm(group, required=False):
 def __tmhmm_tar_path(group, required=False):
     group.add_argument('-t', '--tmhmm_tar_path', type=str, required=required,
                        help='Path to gzipped tar archive of tmhmm files')
+
+def __unit_min_weight(group, required=False):
+    group.add_argument('--unit_min_weight', type=float, default=0.5, required=required,
+                       help='Minimum fraction of instances in which two genes occur together in the same order and '
+                            'orientation to place them in one unit (default: 0.5)')
 
 def __update(group, required=False):
     group.add_argument('--update', action='store_true', required=required,
@@ -804,6 +814,8 @@ def get_main_parser():
             __merge_min_overlap(grp)
             __max_gap(grp)
             __min_instance_members(grp)
+            __unit_min_weight(grp)
+            __min_occupancy(grp)
             __genome_id_list(grp)
             __taxonomy_list(grp)
             __taxonomy_column(grp)
