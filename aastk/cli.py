@@ -34,6 +34,11 @@ def __all_metadata(group, required=False):
     group.add_argument('--all_metadata', action='store_true', required=required,
                        help='Include all metadata in output file')
 
+def __annotations(group, required=False):
+    group.add_argument('--annotations', type=str, nargs='+', required=required,
+                       help='Annotation ID(s) to plot: the centre(s) of an ego network, or the rows of a heatmap '
+                            '(each extended with up to --top partners)')
+
 def __annotation_columns(group, required=False):
     group.add_argument('--annotation_columns', type=int, default=3, required=required,
                        help='Number of most prevalent annotations shown per position (default: 3)')
@@ -130,8 +135,12 @@ def __downstream(group, required=False):
 def __edge_types(group, required=False):
     group.add_argument('--edge_types', type=str, default='both', choices=['cugo', 'genome', 'both'],
                        required=required,
-                       help='Edge types to compute: cugo (same or nearby CUGO unit), genome (same genome), '
+                       help='Edge types to compute or plot: cugo (same or nearby CUGO unit), genome (same genome), '
                             'or both (default: both)')
+
+def __edges_path(group, required=False):
+    group.add_argument('--edges_path', type=str, required=required,
+                       help='Path to network edge table (<dataset>_network_edges.tsv from aastk network)')
 
 def __environmental_data(group, required=False):
     group.add_argument('--environmental_data', action='store_true', required=required,
@@ -165,6 +174,10 @@ def __force(group, required=False):
 def __genome_id_list(group, required=False):
     group.add_argument('-g', '--genome_id_list', type=str, required=required,
                        help='Path to list of GlobDB genome IDs (one per line) to restrict the analysis to')
+
+def __graphml(group, required=False):
+    group.add_argument('--graphml', action='store_true', required=required,
+                       help='Also write the network as GraphML (for Cytoscape, Gephi, networkx, igraph)')
 
 def __high_level_environment_path(group, required=False):
     group.add_argument('--high_level_environment_path', type=str, required=required,
@@ -301,6 +314,10 @@ def __no_cluster(group, required=False):
     group.add_argument('-n', '--no_cluster', type=int, required=required,
                        help='Number of cluster of choice in TSV file')
 
+def __nodes_path(group, required=False):
+    group.add_argument('--nodes_path', type=str, required=required,
+                       help='Path to network node table (default: derived from --edges_path)')
+
 def __output(group, required=False):
     group.add_argument('-o', '--output', type=str, required=required,
                        help='Output directory (default: current working directory)')
@@ -316,6 +333,11 @@ def __n_svd_components(group, required=False):
 def __perplexity(group, required=False):
     group.add_argument('-p', '--perplexity', type=int, default=50, required=required,
                        help='Perplexity value for tSNE embedding (default: 50)')
+
+def __plot_type(group, required=False):
+    group.add_argument('--plot_type', type=str, choices=['ego', 'heatmap'], required=required,
+                       help='ego: selected annotations and their strongest partners; '
+                            'heatmap: clustered annotation x annotation weight matrix')
 
 def __position(group, required=False):
     group.add_argument('-p', '--position', type=int, required=required,
@@ -387,6 +409,11 @@ def __threads(group, required=False):
     group.add_argument('-n', '--threads', type=int, default=1, required=required,
                        help='Number of threads (default: 1)')
 
+def __top(group, required=False):
+    group.add_argument('--top', type=int, default=30, required=required,
+                       help='Number of strongest partners added to --annotations, or without --annotations the '
+                            'number of highest-degree annotations in a heatmap (default: 30)')
+
 def __tmh(group, required=False):
     group.add_argument('--tmh', action='store_true', required=required,
                        help='Generate transmembrane helices plot')
@@ -410,6 +437,12 @@ def __update(group, required=False):
 def __upstream(group, required=False):
     group.add_argument('--upstream', type=int, required=required,
                        help='Number of positions upstream of the target protein')
+
+def __weight(group, required=False):
+    group.add_argument('--weight', type=str, default='weight_low', choices=['weight_low', 'weight_high', 'fraction'],
+                       required=required,
+                       help='Edge weight to plot; fraction (heatmap with one edge type only) shows the fraction of '
+                            'the row annotation\'s occurrences with the column annotation (default: weight_low)')
 
 def __yaml(group, required=False):
     group.add_argument('-y', '--yaml', type=str, required=required,
@@ -688,8 +721,26 @@ def get_main_parser():
             __min_edge_count(grp)
             __min_weight_high(grp)
             __min_weight_low(grp)
+            __graphml(grp)
             __output(grp)
             __threads(grp)
+            __force(grp)
+
+    with subparser(sub_parsers, 'network_plot', 'Plot an aastk network as an ego network or clustered heatmap') as parser:
+        with arg_group(parser, 'Required arguments') as grp:
+            __edges_path(grp, required=True)
+            __plot_type(grp, required=True)
+        with arg_group(parser, 'Optional') as grp:
+            __annotations(grp)
+            __top(grp)
+            __edge_types(grp)
+            __weight(grp)
+            __min_edge_count(grp)
+            __min_weight_high(grp)
+            __min_weight_low(grp)
+            __nodes_path(grp)
+            __output(grp)
+            __svg(grp)
             __force(grp)
 
     with subparser(sub_parsers, 'gene_family', 'Generate per-gene-family info/synteny/validation YAML files from a GlobDB protein master sheet') as parser:

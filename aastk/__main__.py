@@ -35,6 +35,7 @@ def print_help():
     pasr_plot      Scatterplot with max score on the x-axis and score against the seed db on y-axis
     casm_plot      Scatterplot of sequences with tSNE coordinates as axes
     cugo_plot      Consensus genomic context plot of annotation, length, and transmembrane segments
+    network_plot   Ego network or clustered heatmap of an annotation co-occurrence network
 
   Database utilities
     database       Construct an SQL database from amino acid fasta sequences and associated metadata
@@ -70,7 +71,7 @@ def main():
     from aastk.db.meta import meta, list_metadata, parse_query
     from aastk.db.export import export_fasta, export_by_metadata
     from aastk.db.gene_family import gene_family
-    from aastk.network import network
+    from aastk.network import network, network_plot
 
     output_dir = getattr(args, 'output', getattr(args, 'output_dir', None))
     logger = logger_setup(silent=args.silent, output_dir=output_dir)
@@ -334,7 +335,25 @@ def main():
                 min_edge_count=args.min_edge_count,
                 min_weight_high=args.min_weight_high,
                 min_weight_low=args.min_weight_low,
+                graphml=args.graphml,
                 threads=args.threads,
+                force=args.force
+            )
+
+        elif args.subparser_name == 'network_plot':
+            network_plot(
+                edges_path=args.edges_path,
+                plot_type=args.plot_type,
+                output_dir=args.output,
+                nodes_path=args.nodes_path,
+                annotations=args.annotations,
+                top=args.top,
+                edge_types=args.edge_types,
+                weight=args.weight,
+                min_edge_count=args.min_edge_count,
+                min_weight_high=args.min_weight_high,
+                min_weight_low=args.min_weight_low,
+                svg=args.svg,
                 force=args.force
             )
 
