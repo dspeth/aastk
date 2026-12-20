@@ -72,6 +72,10 @@ def __chunk_dir(group, required=False):
     group.add_argument('--chunk_dir', type=str, required=required,
                        help='Path to directory containing the chunk subfolders of gzipped SQLite shard databases')
 
+def __cog_nodes(group, required=False):
+    group.add_argument('--cog_nodes', type=str, required=required,
+                       help='Node table of a COG network run with --partition')
+
 def __cog_gff(group, required=False):
     group.add_argument('-c', '--cog_gff', type=str, required=required,
                        help='Path to (.tar.gz) GFF directory containing COG annotations')
@@ -233,6 +237,10 @@ def __keep(group, required=False):
     group.add_argument('--keep', action='store_true', required=required,
                        help='Keep intermediate files in specified paths')
 
+def __kegg_nodes(group, required=False):
+    group.add_argument('--kegg_nodes', type=str, required=required,
+                       help='Node table of a KEGG network run with --partition')
+
 def __kegg_definitions(group, required=False):
     group.add_argument('--kegg_definitions', action='store_true', required=required,
                        help='Import KEGG definitions')
@@ -276,6 +284,11 @@ def __matrix(group, required=False):
     group.add_argument('-m', '--matrix', type=str, default='BLOSUM45', required=required,
                        help='BLOSUM substitution matrix: BLOSUM45, BLOSUM62 (default: BLOSUM45)')
 
+def __max_gap(group, required=False):
+    group.add_argument('--max_gap', type=int, default=5, required=required,
+                       help='Maximum number of other genes between two members of a module instance, and number '
+                            'of flanking genes kept on each side (default: 5)')
+
 def __max_score_max(group, required=False):
     group.add_argument('-u', '--max_score_max', type=int, required=required,
                        help='Upper cutoff for max score range')
@@ -283,6 +296,11 @@ def __max_score_max(group, required=False):
 def __max_score_min(group, required=False):
     group.add_argument('-l', '--max_score_min', type=int, required=required,
                        help='Lower cutoff for max score range')
+
+def __merge_min_overlap(group, required=False):
+    group.add_argument('--merge_min_overlap', type=float, default=0.3, required=required,
+                       help='Minimum fraction of the smaller module\'s proteins shared by two modules of different '
+                            'annotation sources for them to be merged (default: 0.3)')
 
 def __metadata(group, required=False):
     group.add_argument('--metadata', type=str, required=required,
@@ -298,6 +316,10 @@ def __min_edge_count(group, required=False):
     group.add_argument('--min_edge_count', type=int, default=1, required=required,
                        help='Minimum co-occurrence count of an edge, min(source_count, target_count), '
                             'for it to be written (default: 1)')
+
+def __min_instance_members(group, required=False):
+    group.add_argument('--min_instance_members', type=int, default=2, required=required,
+                       help='Minimum number of distinct module members for a module instance (default: 2)')
 
 def __min_weight_high(group, required=False):
     group.add_argument('--min_weight_high', type=float, default=0.0, required=required,
@@ -334,6 +356,10 @@ def __params(group, required=False):
 def __n_svd_components(group, required=False):
     group.add_argument('--n_svd_components', type=int, default=50, required=required,
                        help='Number of TruncatedSVD dimensions used to pre-reduce sparse matrices before t-SNE (default: 50)')
+
+def __pfam_nodes(group, required=False):
+    group.add_argument('--pfam_nodes', type=str, required=required,
+                       help='Node table of a Pfam network run with --partition')
 
 def __perplexity(group, required=False):
     group.add_argument('-p', '--perplexity', type=int, default=50, required=required,
@@ -765,6 +791,24 @@ def get_main_parser():
             __nodes_path(grp)
             __output(grp)
             __svg(grp)
+            __force(grp)
+
+    with subparser(sub_parsers, 'cugo_units', 'CUGO UNITS: Genomic units from network modules of COG, KEGG and Pfam') as parser:
+        with arg_group(parser, 'Required arguments') as grp:
+            __db_path(grp, required=True)
+        with arg_group(parser, 'Module input (at least one)') as grp:
+            __cog_nodes(grp)
+            __kegg_nodes(grp)
+            __pfam_nodes(grp)
+        with arg_group(parser, 'Optional') as grp:
+            __merge_min_overlap(grp)
+            __max_gap(grp)
+            __min_instance_members(grp)
+            __genome_id_list(grp)
+            __taxonomy_list(grp)
+            __taxonomy_column(grp)
+            __output(grp)
+            __threads(grp)
             __force(grp)
 
     with subparser(sub_parsers, 'gene_family', 'Generate per-gene-family info/synteny/validation YAML files from a GlobDB protein master sheet') as parser:
