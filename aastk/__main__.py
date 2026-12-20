@@ -22,6 +22,7 @@ def print_help():
     cugo           Retrieve, calculate, and visualise consensus genomic context of protein data sets
                       Runs the subcommands: context, cugo_plot
     meta           Retrieve protein metadata from AASTK SQLite database
+    network        Build an annotation co-occurrence network from CUGO units in the AASTK SQLite database
 
   Helper tools:
     pasr_select    Select target sequences from pasr run based on bsr and score cutoffs
@@ -69,6 +70,7 @@ def main():
     from aastk.db.meta import meta, list_metadata, parse_query
     from aastk.db.export import export_fasta, export_by_metadata
     from aastk.db.gene_family import gene_family
+    from aastk.network import network
 
     output_dir = getattr(args, 'output', getattr(args, 'output_dir', None))
     logger = logger_setup(silent=args.silent, output_dir=output_dir)
@@ -315,6 +317,19 @@ def main():
                 taxonomy_list=args.taxonomy_list,
                 taxonomy_column=args.taxonomy_column,
                 output=args.output,
+                threads=args.threads,
+                force=args.force
+            )
+
+        elif args.subparser_name == 'network':
+            network(
+                db_path=args.db_path,
+                annotation_source=args.annotation_source,
+                output_dir=args.output,
+                genome_id_list=args.genome_id_list,
+                taxonomy_list=args.taxonomy_list,
+                taxonomy_column=args.taxonomy_column,
+                min_edge_weight=args.min_edge_weight,
                 threads=args.threads,
                 force=args.force
             )

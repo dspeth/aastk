@@ -158,7 +158,7 @@ def __force(group, required=False):
 
 def __genome_id_list(group, required=False):
     group.add_argument('-g', '--genome_id_list', type=str, required=required,
-                       help='Path to list of GlobDB genome IDs (one per line) to restrict exported sequences to')
+                       help='Path to list of GlobDB genome IDs (one per line) to restrict the analysis to')
 
 def __high_level_environment_path(group, required=False):
     group.add_argument('--high_level_environment_path', type=str, required=required,
@@ -275,6 +275,11 @@ def __metadata_query(group, required=False):
                             '(repeatable; repeating the same column ORs its values, different columns are ANDed). '
                             'Run "aastk list_metadata" to view available columns.')
 
+def __min_edge_weight(group, required=False):
+    group.add_argument('--min_edge_weight', type=int, default=1, required=required,
+                       help='Minimum number of CUGO units in which two annotations co-occur '
+                            'for their edge to be written (default: 1)')
+
 
 def __no_cluster(group, required=False):
     group.add_argument('-n', '--no_cluster', type=int, required=required,
@@ -355,7 +360,7 @@ def __taxonomy_column(group, required=False):
 
 def __taxonomy_list(group, required=False):
     group.add_argument('--taxonomy_list', type=str, required=required,
-                       help='Path to list of taxon values (one per line) to restrict exported sequences to; '
+                       help='Path to list of taxon values (one per line) to restrict the analysis to; '
                             'requires --taxonomy_column')
 
 def __taxonomy_path(group, required=False):
@@ -650,6 +655,19 @@ def get_main_parser():
             __genome_id_list(grp)
             __taxonomy_list(grp)
             __taxonomy_column(grp)
+            __output(grp)
+            __threads(grp)
+            __force(grp)
+
+    with subparser(sub_parsers, 'network', 'NETWORK: Annotation co-occurrence network from CUGO units') as parser:
+        with arg_group(parser, 'Required arguments') as grp:
+            __db_path(grp, required=True)
+        with arg_group(parser, 'Optional') as grp:
+            __annotation_source(grp)
+            __genome_id_list(grp)
+            __taxonomy_list(grp)
+            __taxonomy_column(grp)
+            __min_edge_weight(grp)
             __output(grp)
             __threads(grp)
             __force(grp)
