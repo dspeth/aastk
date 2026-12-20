@@ -326,10 +326,14 @@ def main():
                 db_path=args.db_path,
                 annotation_source=args.annotation_source,
                 output_dir=args.output,
+                edge_types=args.edge_types,
+                cugo_range=args.cugo_range,
                 genome_id_list=args.genome_id_list,
                 taxonomy_list=args.taxonomy_list,
                 taxonomy_column=args.taxonomy_column,
-                min_edge_weight=args.min_edge_weight,
+                min_edge_count=args.min_edge_count,
+                min_weight_high=args.min_weight_high,
+                min_weight_low=args.min_weight_low,
                 threads=args.threads,
                 force=args.force
             )

@@ -97,7 +97,7 @@ def __cugo(group, required=False):
 
 def __cugo_range(group, required=False):
     group.add_argument('--cugo_range', type=int, default=0, required=required,
-                       help='Number of adjacent CUGO units to include on each side of the target\'s CUGO unit (default: 0)')
+                       help='Number of adjacent CUGO units to include on each side of a (target) CUGO unit (default: 0)')
 
 def __culture_collection(group, required=False):
     group.add_argument('--culture_collection', action='store_true', required=required,
@@ -126,6 +126,12 @@ def __density(group, required=False):
 def __downstream(group, required=False):
     group.add_argument('--downstream', type=int, required=required,
                        help='Number of positions downstream of the target protein')
+
+def __edge_types(group, required=False):
+    group.add_argument('--edge_types', type=str, default='both', choices=['cugo', 'genome', 'both'],
+                       required=required,
+                       help='Edge types to compute: cugo (same or nearby CUGO unit), genome (same genome), '
+                            'or both (default: both)')
 
 def __environmental_data(group, required=False):
     group.add_argument('--environmental_data', action='store_true', required=required,
@@ -275,10 +281,20 @@ def __metadata_query(group, required=False):
                             '(repeatable; repeating the same column ORs its values, different columns are ANDed). '
                             'Run "aastk list_metadata" to view available columns.')
 
-def __min_edge_weight(group, required=False):
-    group.add_argument('--min_edge_weight', type=int, default=1, required=required,
-                       help='Minimum number of CUGO units in which two annotations co-occur '
-                            'for their edge to be written (default: 1)')
+def __min_edge_count(group, required=False):
+    group.add_argument('--min_edge_count', type=int, default=1, required=required,
+                       help='Minimum co-occurrence count of an edge, min(source_count, target_count), '
+                            'for it to be written (default: 1)')
+
+def __min_weight_high(group, required=False):
+    group.add_argument('--min_weight_high', type=float, default=0.0, required=required,
+                       help='Minimum weight_high (larger of the two co-occurrence fractions) '
+                            'for an edge to be written (default: 0)')
+
+def __min_weight_low(group, required=False):
+    group.add_argument('--min_weight_low', type=float, default=0.0, required=required,
+                       help='Minimum weight_low (smaller of the two co-occurrence fractions) '
+                            'for an edge to be written (default: 0)')
 
 
 def __no_cluster(group, required=False):
@@ -664,10 +680,14 @@ def get_main_parser():
             __db_path(grp, required=True)
         with arg_group(parser, 'Optional') as grp:
             __annotation_source(grp)
+            __edge_types(grp)
+            __cugo_range(grp)
             __genome_id_list(grp)
             __taxonomy_list(grp)
             __taxonomy_column(grp)
-            __min_edge_weight(grp)
+            __min_edge_count(grp)
+            __min_weight_high(grp)
+            __min_weight_low(grp)
             __output(grp)
             __threads(grp)
             __force(grp)
