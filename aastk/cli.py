@@ -310,6 +310,11 @@ def __min_weight_low(group, required=False):
                             'for an edge to be written (default: 0)')
 
 
+def __modules(group, required=False):
+    group.add_argument('--modules', type=int, nargs='+', required=required,
+                       help='Module number(s) from network --partition whose annotations are plotted '
+                            '(with or instead of --annotations)')
+
 def __no_cluster(group, required=False):
     group.add_argument('-n', '--no_cluster', type=int, required=required,
                        help='Number of cluster of choice in TSV file')
@@ -333,6 +338,21 @@ def __n_svd_components(group, required=False):
 def __perplexity(group, required=False):
     group.add_argument('-p', '--perplexity', type=int, default=50, required=required,
                        help='Perplexity value for tSNE embedding (default: 50)')
+
+def __partition(group, required=False):
+    group.add_argument('--partition', action='store_true', required=required,
+                       help='Partition annotations into modules: connected components of the cugo edges that pass '
+                            '--partition_min_edge_count and --partition_min_weight_low')
+
+def __partition_min_edge_count(group, required=False):
+    group.add_argument('--partition_min_edge_count', type=int, default=None, required=required,
+                       help='Minimum count (smaller of source_count/target_count) for a cugo edge to join '
+                            'annotations into a module (default: --min_edge_count)')
+
+def __partition_min_weight_low(group, required=False):
+    group.add_argument('--partition_min_weight_low', type=float, default=None, required=required,
+                       help='Minimum weight_low for a cugo edge to join annotations into a module '
+                            '(default: --min_weight_low)')
 
 def __plot_type(group, required=False):
     group.add_argument('--plot_type', type=str, choices=['ego', 'heatmap'], required=required,
@@ -411,8 +431,8 @@ def __threads(group, required=False):
 
 def __top(group, required=False):
     group.add_argument('--top', type=int, default=30, required=required,
-                       help='Number of strongest partners added to --annotations, or without --annotations the '
-                            'number of highest-degree annotations in a heatmap (default: 30)')
+                       help='Number of strongest partners added to --annotations/--modules (0: none), or without '
+                            'them the number of highest-degree annotations in a heatmap (default: 30)')
 
 def __tmh(group, required=False):
     group.add_argument('--tmh', action='store_true', required=required,
@@ -722,6 +742,9 @@ def get_main_parser():
             __min_weight_high(grp)
             __min_weight_low(grp)
             __graphml(grp)
+            __partition(grp)
+            __partition_min_edge_count(grp)
+            __partition_min_weight_low(grp)
             __output(grp)
             __threads(grp)
             __force(grp)
@@ -732,6 +755,7 @@ def get_main_parser():
             __plot_type(grp, required=True)
         with arg_group(parser, 'Optional') as grp:
             __annotations(grp)
+            __modules(grp)
             __top(grp)
             __edge_types(grp)
             __weight(grp)

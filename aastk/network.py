@@ -22,12 +22,16 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
+import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 from scipy.cluster.hierarchy import dendrogram, linkage
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial.distance import squareform
 from tqdm import tqdm
 
@@ -46,6 +50,7 @@ EDGE_TYPES = ['cugo', 'genome']
 EDGE_COLUMNS = ['source', 'target', 'edge_type', 'source_count', 'target_count',
                 'source_fraction', 'target_fraction', 'weight_high', 'weight_low', 'genome_count']
 NODE_COLUMNS = ['annotation', 'protein_count', 'cugo_count', 'genome_count', 'degree_cugo', 'degree_genome']
+MODULE_COLUMNS = ['module', 'size', 'cugo_edges', 'mean_weight_low', 'members']
 DEFINITION_TABLES = {
     'COG': ('cog_data', 'COG_ID', 'COG_definition'),
     'KEGG': ('kegg_data', 'KEGG_ID', 'KEGG_definition'),
@@ -76,6 +81,26 @@ def _validate_filters(min_edge_count: int, min_weight_high: float, min_weight_lo
     for name, value in (('--min_weight_high', min_weight_high), ('--min_weight_low', min_weight_low)):
         if not 0.0 <= value <= 1.0:
             raise ValueError(f'{name} must be between 0 and 1')
+
+
+def _partition_filters(partition: bool, types: list, min_edge_count: int, min_weight_low: float,
+                       partition_min_edge_count: int, partition_min_weight_low: float) -> tuple:
+    """Check the partition options; return the partition thresholds (defaulting to the edge filters)."""
+    if not partition:
+        if partition_min_edge_count is not None or partition_min_weight_low is not None:
+            raise ValueError('--partition_min_edge_count and --partition_min_weight_low need --partition')
+        return None, None
+    if 'cugo' not in types:
+        raise ValueError('--partition uses cugo edges; it needs --edge_types cugo or both')
+    if partition_min_edge_count is None:
+        partition_min_edge_count = min_edge_count
+    if partition_min_weight_low is None:
+        partition_min_weight_low = min_weight_low
+    if partition_min_edge_count < 1:
+        raise ValueError('--partition_min_edge_count must be at least 1')
+    if not 0.0 <= partition_min_weight_low <= 1.0:
+        raise ValueError('--partition_min_weight_low must be between 0 and 1')
+    return partition_min_edge_count, partition_min_weight_low
 
 
 def select_genomes(db_path: str,
@@ -408,17 +433,55 @@ def write_graphml(nodes: pd.DataFrame, edges: pd.DataFrame, graphml_path: str):
         f.write('  <graph id="G" edgedefault="undirected">\n')
 
         for row in zip(nodes['annotation'], *(nodes[col] for col in node_attributes)):
+            # missing values (e.g. no module) are left out, as GraphML intends
             data = ''.join(f'<data key="n_{col}">{_graphml_value(value)}</data>'
-                           for col, value in zip(node_attributes, row[1:]))
+                           for col, value in zip(node_attributes, row[1:]) if not pd.isna(value))
             f.write(f'    <node id={quoteattr(str(row[0]))}>{data}</node>\n')
 
         for i, row in enumerate(zip(edges['source'], edges['target'], *(edges[col] for col in edge_attributes))):
             data = ''.join(f'<data key="e_{col}">{_graphml_value(value)}</data>'
-                           for col, value in zip(edge_attributes, row[2:]))
+                           for col, value in zip(edge_attributes, row[2:]) if not pd.isna(value))
             f.write(f'    <edge id="e{i}" source={quoteattr(str(row[0]))} target={quoteattr(str(row[1]))}>'
                     f'{data}</edge>\n')
 
         f.write('  </graph>\n</graphml>\n')
+
+
+def cugo_modules(edges: pd.DataFrame) -> tuple:
+    """Partition annotations into connected components of the cugo edges.
+
+    Returns ({annotation: module}, module table); cugo_edges and mean_weight_low in the module
+    table describe the edges used for the partition. Modules are numbered 1, 2, ... by decreasing
+    size (ties broken by first member name); annotations without cugo edges get no module.
+    """
+    cugo = edges[edges['edge_type'] == 'cugo']
+    if cugo.empty:
+        return {}, pd.DataFrame(columns=MODULE_COLUMNS)
+
+    names = np.array(sorted(set(cugo['source']) | set(cugo['target'])), dtype=object)
+    index = {name: i for i, name in enumerate(names)}
+    rows = cugo['source'].map(index).to_numpy()
+    cols = cugo['target'].map(index).to_numpy()
+    adjacency = coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(len(names), len(names)))
+    _, labels = connected_components(adjacency, directed=False)
+
+    # names are sorted, so the first member of each component is its alphabetically first annotation
+    components = pd.DataFrame({'annotation': names, 'component': labels})
+    summary = components.groupby('component')['annotation'].agg(['size', 'first'])
+    summary = summary.sort_values(['size', 'first'], ascending=[False, True])
+    module_of_component = {component: rank for rank, component in enumerate(summary.index, start=1)}
+    module = dict(zip(names, (module_of_component[c] for c in labels)))
+
+    edge_module = cugo['source'].map(module)
+    modules = pd.DataFrame({
+        'module': range(1, len(summary) + 1),
+        'size': summary['size'].to_numpy(),
+    })
+    modules['cugo_edges'] = modules['module'].map(edge_module.value_counts()).astype(int)
+    modules['mean_weight_low'] = modules['module'].map(cugo.groupby(edge_module)['weight_low'].mean())
+    members = components.assign(module=components['component'].map(module_of_component))
+    modules['members'] = modules['module'].map(members.groupby('module')['annotation'].agg(','.join))
+    return module, modules[MODULE_COLUMNS]
 
 
 def write_network(counts: dict,
@@ -430,6 +493,9 @@ def write_network(counts: dict,
                   min_weight_high: float = 0.0,
                   min_weight_low: float = 0.0,
                   graphml: bool = False,
+                  partition: bool = False,
+                  partition_min_edge_count: int = None,
+                  partition_min_weight_low: float = None,
                   db_path: str = None,
                   force: bool = False) -> tuple:
     """Write the node and edge tables of the network as TSV, and optionally as GraphML.
@@ -437,9 +503,18 @@ def write_network(counts: dict,
     An edge is written when min(source_count, target_count) >= min_edge_count and its
     weight_high and weight_low reach the given minimums. All annotations are written as nodes,
     with per-edge-type degrees computed from the edges that are written.
+
+    With partition, annotations are split into modules: the connected components of the cugo
+    edges with min(source_count, target_count) >= partition_min_edge_count and
+    weight_low >= partition_min_weight_low (by default the edge filters). These thresholds are
+    independent of the edge filters: a strict partition can be combined with a permissive
+    edge table. Modules are added to the nodes (module, module_size), to the written cugo
+    edges that were used for the partition (module), and written as a module table.
     """
     _validate_filters(min_edge_count, min_weight_high, min_weight_low)
     types = _resolve_edge_types(edge_types)
+    partition_min_edge_count, partition_min_weight_low = _partition_filters(
+        partition, types, min_edge_count, min_weight_low, partition_min_edge_count, partition_min_weight_low)
     edges_path = ensure_path(output_dir, f'{dataset}_network_edges.tsv', force=force)
     nodes_path = ensure_path(output_dir, f'{dataset}_network_nodes.tsv', force=force)
 
@@ -449,6 +524,14 @@ def write_network(counts: dict,
     if 'genome' in types:
         tables.append(genome_edge_table(counts, min_edge_count=min_edge_count))
     edges = pd.concat(tables, ignore_index=True)
+
+    if partition:
+        min_count = np.minimum(edges['source_count'], edges['target_count'])
+        in_partition = ((edges['edge_type'] == 'cugo')
+                        & (min_count >= partition_min_edge_count)
+                        & (edges['weight_low'] >= partition_min_weight_low))
+        module, modules = cugo_modules(edges[in_partition])
+        edges['module'] = edges['source'].map(module).where(in_partition).astype('Int64')
 
     keep = ((np.minimum(edges['source_count'], edges['target_count']) >= min_edge_count)
             & (edges['weight_high'] >= min_weight_high)
@@ -466,10 +549,22 @@ def write_network(counts: dict,
         typed = edges[edges['edge_type'] == edge_type]
         degree = pd.concat([typed['source'], typed['target']]).value_counts()
         nodes[f'degree_{edge_type}'] = nodes['annotation'].map(degree).fillna(0).astype(int)
+    if partition:
+        nodes['module'] = nodes['annotation'].map(module).astype('Int64')
+        nodes['module_size'] = nodes['module'].map(dict(zip(modules['module'], modules['size']))).astype('Int64')
     definitions = _fetch_definitions(db_path, annotation_source) if db_path else {}
     if definitions:
         nodes['definition'] = nodes['annotation'].map(definitions).fillna('')
     nodes.to_csv(nodes_path, sep='\t', index=False)
+
+    if partition:
+        modules_path = ensure_path(output_dir, f'{dataset}_network_modules.tsv', force=force)
+        modules.to_csv(modules_path, sep='\t', index=False, float_format='%.4f')
+        sizes = modules['size']
+        logger.info(f"Partitioned {int(sizes.sum())} annotations into {len(modules)} modules using "
+                    f"{int(modules['cugo_edges'].sum())} cugo edges with min count >= {partition_min_edge_count} "
+                    f"and weight_low >= {partition_min_weight_low:g} (largest {int(sizes.max()) if len(sizes) else 0}, "
+                    f"{int((sizes == 2).sum())} pairs); wrote {modules_path}")
 
     if graphml:
         graphml_path = ensure_path(output_dir, f'{dataset}_network.graphml', force=force)
@@ -495,6 +590,9 @@ def network(db_path: str,
             min_weight_high: float = 0.0,
             min_weight_low: float = 0.0,
             graphml: bool = False,
+            partition: bool = False,
+            partition_min_edge_count: int = None,
+            partition_min_weight_low: float = None,
             threads: int = 1,
             force: bool = False) -> tuple:
     """Build an annotation co-occurrence network (cugo and/or genome edges) and write node/edge TSV tables."""
@@ -504,6 +602,8 @@ def network(db_path: str,
     if cugo_range < 0:
         raise ValueError('--cugo_range must be 0 or larger')
     _validate_filters(min_edge_count, min_weight_high, min_weight_low)
+    _partition_filters(partition, types, min_edge_count, min_weight_low,
+                       partition_min_edge_count, partition_min_weight_low)
 
     name_parts = [Path(db_path).name.split('.')[0]]
     for filter_path in (genome_id_list, taxonomy_list):
@@ -519,6 +619,8 @@ def network(db_path: str,
         ensure_path(output_dir, f'{dataset}_network_{suffix}.tsv', force=force)
     if graphml:
         ensure_path(output_dir, f'{dataset}_network.graphml', force=force)
+    if partition:
+        ensure_path(output_dir, f'{dataset}_network_modules.tsv', force=force)
 
     logger.info("Selecting genomes...")
     genome_ids = select_genomes(db_path=db_path,
@@ -544,6 +646,9 @@ def network(db_path: str,
                          min_weight_high=min_weight_high,
                          min_weight_low=min_weight_low,
                          graphml=graphml,
+                         partition=partition,
+                         partition_min_edge_count=partition_min_edge_count,
+                         partition_min_weight_low=partition_min_weight_low,
                          db_path=db_path,
                          force=force)
 
@@ -554,6 +659,9 @@ def network(db_path: str,
 PLOT_TYPES = ['ego', 'heatmap']
 PLOT_WEIGHTS = ['weight_low', 'weight_high', 'fraction']
 EDGE_READ_CHUNK = 2_000_000
+MAX_MODULE_COLOURS = 20
+NO_MODULE_COLOUR = 'white'
+OTHER_MODULE_COLOUR = '#bbbbbb'
 
 
 def _safe_name(values: list, max_length: int = 60) -> str:
@@ -595,9 +703,63 @@ def load_edges(edges_path: str,
 
 def load_nodes(nodes_path: str) -> pd.DataFrame:
     if not nodes_path or not Path(nodes_path).is_file():
-        logger.warning(f"Node table not found ({nodes_path}); nodes are drawn at equal size")
+        logger.warning(f"Node table not found ({nodes_path}); plotting without node sizes and modules")
         return None
-    return pd.read_csv(nodes_path, sep='\t', dtype={'annotation': str}).set_index('annotation')
+    nodes = pd.read_csv(nodes_path, sep='\t', dtype={'annotation': str}).set_index('annotation')
+    for col in ('module', 'module_size'):
+        if col in nodes.columns:
+            nodes[col] = nodes[col].astype('Int64')
+    return nodes
+
+
+def module_members(nodes: pd.DataFrame, modules: list) -> list:
+    """Return the annotations of the given modules, module by module, largest protein count first."""
+    if nodes is None or 'module' not in nodes.columns:
+        raise ValueError('--modules needs a node table with modules; run network with --partition '
+                         '(and pass --nodes_path if the node table is not next to the edge table)')
+    present = set(nodes['module'].dropna().astype(int))
+    missing = [m for m in modules if m not in present]
+    if missing:
+        logger.warning(f"Module(s) not in the node table, skipped: {', '.join(map(str, missing))}")
+    members = []
+    for m in dict.fromkeys(modules):
+        if m in present:
+            group = nodes[nodes['module'] == m]
+            sort_by = 'protein_count' if 'protein_count' in nodes.columns else 'module'
+            members += list(group.sort_values(sort_by, ascending=False, kind='stable').index)
+    if not members:
+        raise RuntimeError('None of the requested modules are in the node table')
+    return members
+
+
+def module_colours(nodes: pd.DataFrame, names: list) -> tuple:
+    """Colour annotations by module: return (colour per name, legend handles), or (None, []).
+
+    The modules with most annotations among `names` (at most MAX_MODULE_COLOURS) get their own
+    colour, other modules share a grey and annotations without a module are white."""
+    if nodes is None or 'module' not in nodes.columns:
+        return None, []
+    module = nodes['module'].reindex(names)
+    counts = module.dropna().astype(int).value_counts()
+    if counts.empty:
+        return None, []
+    ranked = sorted(counts.index, key=lambda m: (-counts[m], m))[:MAX_MODULE_COLOURS]
+    cmap = matplotlib.colormaps['tab10' if len(ranked) <= 10 else 'tab20']
+    colour_of = {m: cmap(i) for i, m in enumerate(sorted(ranked))}
+    colours = [NO_MODULE_COLOUR if pd.isna(m) else colour_of.get(int(m), OTHER_MODULE_COLOUR) for m in module]
+
+    sizes = nodes.groupby('module').size()  # module sizes within the node table
+    handles = [Line2D([0], [0], marker='o', ls='', markerfacecolor=colour_of[m], markeredgecolor='black',
+                      markersize=8, label=f'module {m} ({counts[m]} of {int(sizes[m])})')
+               for m in sorted(ranked)]
+    if len(counts) > len(ranked):
+        handles.append(Line2D([0], [0], marker='o', ls='', markerfacecolor=OTHER_MODULE_COLOUR,
+                              markeredgecolor='black', markersize=8,
+                              label=f'{len(counts) - len(ranked)} other modules'))
+    if module.isna().any():
+        handles.append(Line2D([0], [0], marker='o', ls='', markerfacecolor=NO_MODULE_COLOUR,
+                              markeredgecolor='black', markersize=8, label='no module'))
+    return colours, handles
 
 
 def _check_annotations(edges: pd.DataFrame, annotations: list) -> list:
@@ -735,10 +897,22 @@ def plot_ego_network(edges: pd.DataFrame,
         sizes = np.full(len(names), 150.0)
         size_note = None
     is_centre = np.array([name in centres for name in names])
+    colours, module_handles = module_colours(nodes, names)
+    if colours is None:
+        # no modules: query annotations black, partners white
+        face = np.array(['black' if centre else 'white' for centre in is_centre], dtype=object)
+        centre_width = 0.8
+    else:
+        # modules: fill by module, query annotations with a thick outline
+        face = np.array(colours, dtype=object)
+        centre_width = 2.5
+        legend_handles += [Line2D([], [], ls='', label='')] + module_handles
+        legend_handles.append(Line2D([0], [0], marker='o', ls='', markerfacecolor='white', markeredgecolor='black',
+                                     markeredgewidth=2.5, markersize=8, label='query annotation'))
     ax.scatter(positions[~is_centre, 0], positions[~is_centre, 1], s=sizes[~is_centre],
-               c='white', edgecolors='black', linewidths=0.8, zorder=2)
+               c=list(face[~is_centre]), edgecolors='black', linewidths=0.8, zorder=2)
     ax.scatter(positions[is_centre, 0], positions[is_centre, 1], s=sizes[is_centre],
-               c='black', edgecolors='black', linewidths=0.8, zorder=3)
+               c=list(face[is_centre]), edgecolors='black', linewidths=centre_width, zorder=3)
     label_size = max(5, min(9, 400 / len(names)))
     for name, (x, y), centre in zip(names, positions, is_centre):
         ax.annotate(name, (x, y), xytext=(0, 7), textcoords='offset points', ha='center',
@@ -807,21 +981,38 @@ def plot_heatmap(names: list,
                  edge_types: str,
                  weight: str,
                  title: str,
-                 plot_path: str):
+                 plot_path: str,
+                 nodes: pd.DataFrame = None):
+    """Plot the heatmap; with modules in the node table, a colour strip marks each annotation's module."""
     n = len(names)
     types = _resolve_edge_types(edge_types)
+    colours, module_handles = module_colours(nodes, names)
     size = min(30.0, max(6.0, 0.18 * n + 3))
-    fig, ax = plt.subplots(figsize=(size + 1.5, size))
-    cmap = plt.get_cmap('viridis').copy()
+    fig, ax = plt.subplots(figsize=(size + (3.5 if colours else 1.5), size))
+    cmap = matplotlib.colormaps['viridis'].copy()
     cmap.set_bad('#eeeeee')
     image = ax.imshow(np.ma.masked_invalid(matrix), cmap=cmap, vmin=0, vmax=1, interpolation='nearest')
+    divider = make_axes_locatable(ax)
 
     label_size = max(3, min(9, 500 / n))
     ax.set_xticks(range(n))
-    ax.set_yticks(range(n))
     ax.set_xticklabels(names, rotation=90, fontsize=label_size)
-    ax.set_yticklabels(names, fontsize=label_size)
     ax.tick_params(length=0)
+    label_ax = ax
+    if colours:
+        strip = np.array([matplotlib.colors.to_rgba(c) for c in colours])
+        left = divider.append_axes('left', size=0.15, pad=0.02)
+        top = divider.append_axes('top', size=0.15, pad=0.02)
+        left.imshow(strip[:, None, :], aspect='auto', interpolation='nearest')
+        top.imshow(strip[None, :, :], aspect='auto', interpolation='nearest')
+        top.set_xticks([])
+        top.set_yticks([])
+        left.set_xticks([])
+        ax.set_yticks([])
+        label_ax = left
+    label_ax.set_yticks(range(n))
+    label_ax.set_yticklabels(names, fontsize=label_size)
+    label_ax.tick_params(length=0)
 
     if len(types) == 2:
         ax.plot([-0.5, n - 0.5], [-0.5, n - 0.5], color='white', lw=1)
@@ -831,9 +1022,13 @@ def plot_heatmap(names: list,
     elif weight == 'fraction':
         title += '\ncell = fraction of the row annotation\'s occurrences with the column annotation'
 
-    colourbar = fig.colorbar(image, ax=ax, fraction=0.04, pad=0.02)
+    colourbar = fig.colorbar(image, cax=divider.append_axes('right', size=0.25, pad=0.15))
     colourbar.set_label(weight)
-    ax.set_title(title, fontsize=11)
+    if colours:
+        legend_ax = divider.append_axes('right', size=2.0, pad=0.9)
+        legend_ax.axis('off')
+        legend_ax.legend(handles=module_handles, loc='upper left', frameon=False, fontsize=9, title='node module')
+    (top if colours else ax).set_title(title, fontsize=11)
     plt.savefig(plot_path, dpi=300, bbox_inches='tight')
     plt.close(fig)
 
@@ -843,6 +1038,7 @@ def network_plot(edges_path: str,
                  output_dir: str = None,
                  nodes_path: str = None,
                  annotations: list = None,
+                 modules: list = None,
                  top: int = 30,
                  edge_types: str = 'both',
                  weight: str = 'weight_low',
@@ -853,10 +1049,15 @@ def network_plot(edges_path: str,
                  force: bool = False) -> list:
     """Plot a network written by `network` as an ego network or a clustered heatmap.
 
-    ego:     the given annotations (required) and their `top` strongest partners, laid out so
-             that strongly linked annotations sit close together, with all edges among them.
-    heatmap: annotation x annotation weight matrix of the given annotations plus their `top`
-             partners, or of the `top` highest-degree annotations, ordered by clustering.
+    ego:     the given annotations and/or the members of the given modules, plus their `top`
+             strongest partners, laid out so that strongly linked annotations sit close
+             together, with all edges among them.
+    heatmap: annotation x annotation weight matrix of the given annotations and/or module
+             members plus their `top` partners, or of the `top` highest-degree annotations,
+             ordered by clustering.
+
+    If the node table holds modules (network --partition), nodes are coloured by module.
+    Use --top 0 to show only the selected annotations / modules.
     """
     if plot_type not in PLOT_TYPES:
         raise ValueError(f"Invalid plot_type '{plot_type}'. Must be one of: {', '.join(PLOT_TYPES)}")
@@ -868,11 +1069,18 @@ def network_plot(edges_path: str,
         raise FileNotFoundError(f"Edge table not found: {edges_path}")
     types = _resolve_edge_types(edge_types)
     if plot_type == 'ego':
-        if not annotations:
-            raise ValueError('An ego network plot requires --annotations')
+        if not annotations and not modules:
+            raise ValueError('An ego network plot requires --annotations and/or --modules')
         if weight == 'fraction':
             raise ValueError("weight 'fraction' is directional and only available for heatmaps")
     _validate_filters(min_edge_count, min_weight_high, min_weight_low)
+
+    if nodes_path is None:
+        nodes_path = str(edges_path).replace('_network_edges.tsv', '_network_nodes.tsv')
+    nodes = load_nodes(nodes_path)
+    selection = list(annotations or [])
+    if modules:
+        selection += [m for m in module_members(nodes, modules) if m not in selection]
 
     edges = load_edges(edges_path, edge_types=edge_types, min_edge_count=min_edge_count,
                        min_weight_high=min_weight_high, min_weight_low=min_weight_low)
@@ -884,24 +1092,26 @@ def network_plot(edges_path: str,
     name_parts = [dataset, plot_type]
     if annotations:
         name_parts.append(_safe_name(annotations))
+    if modules:
+        name_parts.append('m' + '-'.join(str(m) for m in dict.fromkeys(modules)))
     name_parts += ['_'.join(types), weight]
     stem = '_'.join(name_parts)
     extensions = ['.png', '.svg'] if svg else ['.png']
     plot_paths = [ensure_path(output_dir, stem + ext, force=force) for ext in extensions]
     matrix_path = ensure_path(output_dir, stem + '.tsv', force=force) if plot_type == 'heatmap' else None
 
+    described = list(annotations or []) + [f'module {m}' for m in dict.fromkeys(modules or [])]
     if plot_type == 'ego':
-        if nodes_path is None:
-            nodes_path = str(edges_path).replace('_network_edges.tsv', '_network_nodes.tsv')
-        nodes = load_nodes(nodes_path)
-        title = f"{dataset}: ego network of {', '.join(annotations)} ({weight})"
+        title = f"{dataset}: ego network of {', '.join(described)} ({weight})"
         for plot_path in plot_paths:
-            plot_ego_network(edges, nodes, annotations, top, weight, title, plot_path)
+            plot_ego_network(edges, nodes, selection, top, weight, title, plot_path)
     else:
-        names, matrix, _ = heatmap_data(edges, annotations, top, edge_types, weight)
+        names, matrix, _ = heatmap_data(edges, selection, top, edge_types, weight)
         title = f"{dataset}: {'/'.join(types)} {weight}, {len(names)} annotations"
+        if described:
+            title += f" ({', '.join(described)}{f' + top {top} partners' if top else ''})"
         for plot_path in plot_paths:
-            plot_heatmap(names, matrix, edge_types, weight, title, plot_path)
+            plot_heatmap(names, matrix, edge_types, weight, title, plot_path, nodes=nodes)
         pd.DataFrame(matrix, index=names, columns=names).to_csv(matrix_path, sep='\t', float_format='%.4f',
                                                                 index_label='annotation')
         logger.info(f"Wrote heatmap matrix to {matrix_path}")

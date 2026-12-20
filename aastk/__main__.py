@@ -336,6 +336,9 @@ def main():
                 min_weight_high=args.min_weight_high,
                 min_weight_low=args.min_weight_low,
                 graphml=args.graphml,
+                partition=args.partition,
+                partition_min_edge_count=args.partition_min_edge_count,
+                partition_min_weight_low=args.partition_min_weight_low,
                 threads=args.threads,
                 force=args.force
             )
@@ -347,6 +350,7 @@ def main():
                 output_dir=args.output,
                 nodes_path=args.nodes_path,
                 annotations=args.annotations,
+                modules=args.modules,
                 top=args.top,
                 edge_types=args.edge_types,
                 weight=args.weight,
