@@ -36,8 +36,10 @@ separate loci (copies).
 """
 import logging
 import multiprocessing
-from collections import Counter, defaultdict
+import tempfile
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -53,6 +55,7 @@ logger = logging.getLogger(__name__)
 
 SOURCES = ['COG', 'KEGG', 'Pfam']
 GENOMES_PER_TASK = 25
+TASKS_PER_THREAD = 2           # tasks submitted but not yet written, per thread (bounds memory)
 
 MERGED_MODULE_COLUMNS = ['module', 'source_modules', 'n_source_modules', 'n_annotations', 'member_proteins',
                          'instance_members', 'instances', 'genomes', 'multi_instance_genomes', 'max_instances',
@@ -266,8 +269,15 @@ def _instance_rows(genome_id: str, contig: str, genes: list, module: int, run: l
     return instance, gene_rows
 
 
+def _tsv_lines(rows: list) -> str:
+    """Rows as TSV text: workers return text rather than lists of objects, which is several
+    times smaller to hold and to send back."""
+    return ''.join('\t'.join('' if v is None else str(v) for v in row) + '\n' for row in rows)
+
+
 def _find_batch_instances(db_path: str, genome_ids: list) -> tuple:
-    """Find module instances in a batch of genomes (worker). Returns (instances, gene rows)."""
+    """Find module instances in a batch of genomes (worker).
+    Returns (instances, instance gene rows as TSV text, number of gene rows)."""
     query = """
         SELECT seqID, parent_ID, aa_length, strand, cugo_number, COG_ID, KEGG_ID, Pfam_ID
         FROM protein_data WHERE seqID >= ? AND seqID < ?
@@ -305,32 +315,78 @@ def _find_batch_instances(db_path: str, genome_ids: list) -> tuple:
                 gene_rows.extend([instance_id] + row for row in rows)
     finally:
         conn.close()
-    return instances, gene_rows
+    return instances, _tsv_lines(gene_rows), len(gene_rows)
 
 
 def _batches(genome_ids: list) -> list:
     return [genome_ids[i:i + GENOMES_PER_TASK] for i in range(0, len(genome_ids), GENOMES_PER_TASK)]
 
 
-def _instance_statistics(table: pd.DataFrame, instances: pd.DataFrame) -> pd.DataFrame:
-    if instances.empty:
-        stats = pd.DataFrame(index=table['module'])
-    else:
-        grouped = instances.groupby('module')
-        per_genome = instances.groupby(['module', 'genome']).size()
+def _ordered_results(executor, function, tasks, threads: int):
+    """Yield function(*task) for each task in task order, with at most TASKS_PER_THREAD tasks per
+    thread submitted but not yet yielded. Unlike executor.map, which submits every task at once,
+    finished results cannot pile up while the caller is still writing earlier ones, so memory does
+    not grow with the number of tasks."""
+    window = max(1, threads) * TASKS_PER_THREAD
+    tasks = iter(tasks)
+    pending = deque(executor.submit(function, *task) for task in islice(tasks, window))
+    while pending:
+        result = pending.popleft().result()
+        for task in islice(tasks, 1):
+            pending.append(executor.submit(function, *task))
+        yield result
+
+
+class _InstanceStatistics:
+    """Per-module instance statistics, accumulated batch by batch so the instance table is never held
+    in memory. Every genome is in exactly one batch, so per-genome counts are complete per batch."""
+
+    def __init__(self):
+        self.instance_members = Counter()
+        self.instances = Counter()
+        self.genomes = Counter()
+        self.multi_instance_genomes = Counter()
+        self.max_instances = Counter()
+        self.single_cugo = Counter()
+        self.n_genes = defaultdict(Counter)
+        self.all_genomes = set()
+
+    def update(self, batch: pd.DataFrame):
+        if batch.empty:
+            return
+        grouped = batch.groupby('module')
+        self.instance_members.update(grouped['n_members'].sum().to_dict())
+        self.instances.update(grouped.size().to_dict())
+        self.single_cugo.update(grouped['n_cugo_units'].apply(lambda s: int((s == 1).sum())).to_dict())
+        per_genome = batch.groupby(['module', 'genome']).size()
+        self.genomes.update(per_genome.groupby(level='module').size().to_dict())
+        self.multi_instance_genomes.update((per_genome > 1).groupby(level='module').sum().to_dict())
+        for module, value in per_genome.groupby(level='module').max().items():
+            self.max_instances[module] = max(self.max_instances[module], int(value))
+        for (module, n_genes), count in batch.groupby(['module', 'n_genes']).size().items():
+            self.n_genes[module][n_genes] += count
+        self.all_genomes.update(batch['genome'].unique())
+
+    @staticmethod
+    def _median(counts: Counter) -> float:
+        values = sorted(counts)
+        return float(np.median(np.repeat(values, [counts[v] for v in values])))
+
+    def table(self, table: pd.DataFrame) -> pd.DataFrame:
+        modules = sorted(self.instances)
         stats = pd.DataFrame({
-            'instance_members': grouped['n_members'].sum(),
-            'instances': grouped.size(),
-            'genomes': grouped['genome'].nunique(),
-            'multi_instance_genomes': (per_genome > 1).groupby(level='module').sum(),
-            'max_instances': per_genome.groupby(level='module').max(),
-            'median_genes': grouped['n_genes'].median(),
-            'single_cugo_fraction': grouped['n_cugo_units'].apply(lambda s: (s == 1).mean()),
-        })
-    table = table.join(stats, on='module')
-    for col in ('instance_members', 'instances', 'genomes', 'multi_instance_genomes', 'max_instances'):
-        table[col] = table[col].fillna(0).astype(int)
-    return table[MERGED_MODULE_COLUMNS]
+            'instance_members': [self.instance_members[m] for m in modules],
+            'instances': [self.instances[m] for m in modules],
+            'genomes': [self.genomes[m] for m in modules],
+            'multi_instance_genomes': [self.multi_instance_genomes[m] for m in modules],
+            'max_instances': [self.max_instances[m] for m in modules],
+            'median_genes': [self._median(self.n_genes[m]) for m in modules],
+            'single_cugo_fraction': [self.single_cugo[m] / self.instances[m] for m in modules],
+        }, index=pd.Index(modules, name='module'), dtype=float)
+        table = table.join(stats, on='module')
+        for col in ('instance_members', 'instances', 'genomes', 'multi_instance_genomes', 'max_instances'):
+            table[col] = table[col].fillna(0).astype(int)
+        return table[MERGED_MODULE_COLUMNS]
 
 
 def _dataset_name(db_path: str, genome_id_list: str = None, taxonomy_list: str = None) -> str:
@@ -396,35 +452,39 @@ def module_instances(db_path: str,
     logger.info(f"Merged {len(merged)} source modules into {len(table)} modules "
                 f"(largest combines {table['n_source_modules'].max()}); "
                 f"{n_conflict} proteins belong to more than one merged module")
+    del triples
 
     logger.info(f"Step 2: finding module instances (max_gap {max_gap}, "
                 f"at least {min_instance_members} distinct members)")
-    instance_frames = []
+    statistics = _InstanceStatistics()
+    n_instances = 0
     n_genes = 0
     with ProcessPoolExecutor(max_workers=threads, mp_context=context,
                              initializer=_init_worker,
                              initargs=(labels, merged, max_gap, min_instance_members)) as executor, \
-            open(genes_path, 'w') as genes_file:
+            open(instances_path, 'w') as instances_file, open(genes_path, 'w') as genes_file:
+        instances_file.write('\t'.join(INSTANCE_COLUMNS) + '\n')
         genes_file.write('\t'.join(GENE_COLUMNS) + '\n')
         with tqdm(total=len(genome_ids), desc='Finding module instances', unit='genome') as bar:
-            # map keeps batch order, so output order follows the genome order
-            for batch, (instances, gene_rows) in zip(
-                    batches, executor.map(_find_batch_instances, [db_path] * len(batches), batches)):
-                instance_frames.append(pd.DataFrame(instances, columns=INSTANCE_COLUMNS))
-                genes_file.writelines('\t'.join('' if v is None else str(v) for v in row) + '\n'
-                                      for row in gene_rows)
-                n_genes += len(gene_rows)
+            # results come in batch order, so output order follows the genome order; both tables are
+            # written batch by batch and never held in memory as a whole
+            for batch, (instances, gene_text, n_rows) in zip(batches, _ordered_results(
+                    executor, _find_batch_instances, ((db_path, batch) for batch in batches), threads)):
+                frame = pd.DataFrame(instances, columns=INSTANCE_COLUMNS)
+                frame['nearest_instance'] = frame['nearest_instance'].astype('Int64')
+                frame.to_csv(instances_file, sep='\t', index=False, header=False)
+                statistics.update(frame)
+                n_instances += len(frame)
+                genes_file.write(gene_text)
+                n_genes += n_rows
                 bar.update(len(batch))
-    instances = pd.concat(instance_frames, ignore_index=True)
-    instances.to_csv(instances_path, sep='\t', index=False)
 
-    table = _instance_statistics(table, instances)
+    table = statistics.table(table)
     table.to_csv(modules_path, sep='\t', index=False, float_format='%.4f')
 
-    per_genome = instances.groupby(['module', 'genome']).size()
-    logger.info(f"Found {len(instances)} instances of {instances['module'].nunique()} modules in "
-                f"{instances['genome'].nunique()} genomes; {int((per_genome > 1).sum())} module/genome "
-                f"combinations have more than one instance")
+    logger.info(f"Found {n_instances} instances of {len(statistics.instances)} modules in "
+                f"{len(statistics.all_genomes)} genomes; {sum(statistics.multi_instance_genomes.values())} "
+                f"module/genome combinations have more than one instance")
     logger.info(f"Wrote {modules_path}")
     logger.info(f"Wrote {instances_path}")
     logger.info(f"Wrote {n_genes} instance genes to {genes_path}")
@@ -863,10 +923,40 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
     return unit_rows, position_rows, instance_rows, gene_rows
 
 
-def _read_instance_genes(genes_path: str) -> pd.DataFrame:
-    return pd.read_csv(genes_path, sep='\t', keep_default_na=False,
-                       dtype={'instance': str, 'seqID': str, 'COG_ID': str, 'KEGG_ID': str, 'Pfam_ID': str,
-                              'member_key': str, 'other_modules': str, 'role': str, 'relative_strand': str})
+GENE_DTYPES = {'instance': str, 'seqID': str, 'COG_ID': str, 'KEGG_ID': str, 'Pfam_ID': str,
+               'member_key': str, 'other_modules': str, 'role': str, 'relative_strand': str}
+UNIT_INSTANCE_INPUT_COLUMNS = ['instance', 'module', 'genome', 'contig', 'orientation']
+INSTANCE_DTYPES = {'instance': str, 'genome': str, 'contig': str, 'orientation': str}
+SPLIT_CHUNK_ROWS = 100_000     # rows read at a time when splitting the input tables by module
+
+
+def _split_by_module(path: str, columns: list, dtype: dict, directory: Path, prefix: str) -> Counter:
+    """Split a table into one file per module, reading SPLIT_CHUNK_ROWS rows at a time, so the
+    table is never held in memory as a whole. Returns the number of rows per module."""
+    rows = Counter()
+    for chunk in pd.read_csv(path, sep='\t', usecols=columns, dtype=dtype, keep_default_na=False,
+                             chunksize=SPLIT_CHUNK_ROWS):
+        for module, group in chunk.groupby('module', sort=False):
+            group.to_csv(directory / f'{prefix}_{module}.tsv', sep='\t', index=False,
+                         header=module not in rows, mode='a')
+            rows[module] += len(group)
+    return rows
+
+
+def _partition_module_files(module: int, genes_path: Path, instances_path: Path, max_gap: int,
+                            unit_min_weight: float, min_occupancy: float) -> tuple:
+    """Read one module's genes and instances and partition it (worker). Returns _partition_module()'s
+    tables, with the unit gene rows as TSV text plus their number."""
+    genes = pd.read_csv(genes_path, sep='\t', keep_default_na=False, dtype=GENE_DTYPES)
+    instances = pd.read_csv(instances_path, sep='\t', keep_default_na=False, dtype=INSTANCE_DTYPES)
+    unit_rows, position_rows, instance_rows, gene_rows = _partition_module(
+        module, genes, instances, max_gap, unit_min_weight, min_occupancy)
+    return unit_rows, position_rows, instance_rows, _tsv_lines(gene_rows), len(gene_rows)
+
+
+def _unit_key(unit: str) -> tuple:
+    module, rank = unit.split('.')
+    return int(module), int(rank)
 
 
 def partition_units(instances_path: str,
@@ -883,6 +973,11 @@ def partition_units(instances_path: str,
     Reads the module instance and instance gene tables of module_instances(); max_gap must be the
     value used there. Writes <dataset>_units.tsv (unit types), <dataset>_unit_positions.tsv
     (consensus positions), <dataset>_unit_instances.tsv and <dataset>_unit_genes.tsv.
+
+    Memory: the input tables are split into one temporary file per module (next to the output),
+    each worker reads only its own module, at most TASKS_PER_THREAD modules per thread are in
+    flight, and unit instances and genes are written as modules finish. Peak memory therefore
+    follows the largest modules, not the size of the dataset.
     """
     if not 0.0 < unit_min_weight <= 1.0:
         raise ValueError('--unit_min_weight must be larger than 0 and at most 1')
@@ -897,47 +992,51 @@ def partition_units(instances_path: str,
              for name in ('units', 'unit_positions', 'unit_instances', 'unit_genes')}
 
     logger.info("Step 3: partitioning modules into units")
-    instances = pd.read_csv(instances_path, sep='\t', usecols=['instance', 'module', 'genome', 'contig',
-                                                                'orientation'])
-    genes = _read_instance_genes(genes_path)
-    modules = genes.groupby('module').size().sort_values(ascending=False).index.tolist()
-    gene_groups = dict(tuple(genes.groupby('module')))
-    instance_groups = dict(tuple(instances.groupby('module')))
-    del genes
+    units, positions = [], []
+    n_unit_instances, n_genes = 0, 0
+    genomes = set()
+    with tempfile.TemporaryDirectory(prefix=f'.{dataset}_split_', dir=Path(paths['units']).parent) as tmp:
+        tmp = Path(tmp)
+        logger.info("Splitting module instances and instance genes by module")
+        gene_rows_per_module = _split_by_module(genes_path, GENE_COLUMNS, GENE_DTYPES, tmp, 'genes')
+        _split_by_module(instances_path, UNIT_INSTANCE_INPUT_COLUMNS, INSTANCE_DTYPES, tmp, 'instances')
+        # largest modules first, so the slowest tasks do not end up last
+        modules = sorted(gene_rows_per_module, key=lambda m: (-gene_rows_per_module[m], m))
 
-    units, positions, unit_instances = [], [], []
-    n_genes = 0
-    with ProcessPoolExecutor(max_workers=threads, mp_context=multiprocessing.get_context('spawn')) as executor, \
-            open(paths['unit_genes'], 'w') as genes_file:
-        genes_file.write('\t'.join(UNIT_GENE_COLUMNS) + '\n')
-        futures = [executor.submit(_partition_module, module, gene_groups.pop(module), instance_groups[module],
-                                   max_gap, unit_min_weight, min_occupancy) for module in modules]
-        for future in tqdm(futures, desc='Partitioning modules', unit='module'):
-            unit_rows, position_rows, instance_rows, gene_rows = future.result()
-            units += unit_rows
-            positions += position_rows
-            unit_instances += instance_rows
-            genes_file.writelines('\t'.join(str(v) for v in row) + '\n' for row in gene_rows)
-            n_genes += len(gene_rows)
+        with ProcessPoolExecutor(max_workers=threads, mp_context=multiprocessing.get_context('spawn')) as executor, \
+                open(paths['unit_instances'], 'w') as instances_file, \
+                open(paths['unit_genes'], 'w') as genes_file:
+            instances_file.write('\t'.join(UNIT_INSTANCE_COLUMNS) + '\n')
+            genes_file.write('\t'.join(UNIT_GENE_COLUMNS) + '\n')
 
-    def unit_key(unit):
-        module, rank = unit.split('.')
-        return int(module), int(rank)
+            tasks = ((module, tmp / f'genes_{module}.tsv', tmp / f'instances_{module}.tsv', max_gap,
+                      unit_min_weight, min_occupancy) for module in modules)
+            with tqdm(total=len(modules), desc='Partitioning modules', unit='module') as bar:
+                for unit_rows, position_rows, instance_rows, gene_text, n_rows in _ordered_results(
+                        executor, _partition_module_files, tasks, threads):
+                    units += unit_rows
+                    positions += position_rows
+                    if instance_rows:
+                        frame = pd.DataFrame(instance_rows, columns=UNIT_INSTANCE_COLUMNS)
+                        frame.to_csv(instances_file, sep='\t', index=False, header=False, float_format='%.4f')
+                        genomes.update(frame['genome'].unique())
+                        n_unit_instances += len(frame)
+                    genes_file.write(gene_text)
+                    n_genes += n_rows
+                    bar.update(1)
 
     units = pd.DataFrame(units, columns=UNIT_COLUMNS)
-    units = units.iloc[sorted(range(len(units)), key=lambda i: unit_key(units['unit'].iloc[i]))]
+    units = units.iloc[sorted(range(len(units)), key=lambda i: _unit_key(units['unit'].iloc[i]))]
     units.to_csv(paths['units'], sep='\t', index=False, float_format='%.4f')
     positions = pd.DataFrame(positions, columns=POSITION_COLUMNS)
     positions = positions.iloc[sorted(range(len(positions)),
-                                      key=lambda i: (unit_key(positions['unit'].iloc[i]), positions['position'].iloc[i]))]
+                                      key=lambda i: (_unit_key(positions['unit'].iloc[i]), positions['position'].iloc[i]))]
     positions.to_csv(paths['unit_positions'], sep='\t', index=False, float_format='%.4f')
-    unit_instances = pd.DataFrame(unit_instances, columns=UNIT_INSTANCE_COLUMNS)
-    unit_instances.to_csv(paths['unit_instances'], sep='\t', index=False, float_format='%.4f')
 
     logger.info(f"Partitioned {len(modules)} modules into {len(units)} units "
                 f"({units['n_positions'].median() if len(units) else 0:g} positions median, "
                 f"{int(units['unannotated_positions'].gt(0).sum())} with unannotated positions); "
-                f"{len(unit_instances)} unit instances in {unit_instances['genome'].nunique()} genomes")
+                f"{n_unit_instances} unit instances in {len(genomes)} genomes")
     for name, path in paths.items():
         logger.info(f"Wrote {path}")
     return tuple(paths.values())
