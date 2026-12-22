@@ -11,18 +11,20 @@ Step 2 - module instances: every contig is walked in gene order (gene_callers_id
 proteins of each merged module are grouped into instances: runs of members separated by at
 most --max_gap other genes. A module can have any number of instances per genome (separate
 loci, or copies); each is reported separately. An instance spans its first to last member,
-including the non-member genes between them (inserts, annotated or not), plus up to --max_gap
-flanking genes on each side, so unannotated genes at the edges of a unit are kept as well.
+including the non-member genes between them (inserts, annotated or not), plus up to --max_flank
+flanking genes on each side (default: --max_gap), so unannotated genes at the edges of a unit are kept as well.
 Instances are oriented on the majority strand of their members, so gene order and length
 profiles read in the same direction in every genome. nearest_instance gives the number of genes
 to the closest other instance of the same module on the same contig: small values point to one
-locus split by an insertion longer than --max_gap, large values to separate loci.
+locus split by an insertion longer than --max_gap, large values to separate loci. With
+--cugo_border, instances and their flanking genes end where the CUGO unit ends, so genes of
+neighbouring CUGO units are never part of one instance, or of one unit.
 
 Step 3 - units: each merged module is partitioned into units, using gene order and length.
 Member annotations are split into length classes where their length distribution has more than
 one peak (tokens). Tokens that occur in the same instances in a consistent order and relative
 orientation (fraction of the more frequent token's instances >= --unit_min_weight) are grouped.
-For each group, every instance window (the group's genes plus up to --max_gap flanking genes) is
+For each group, every instance window (the group's genes plus up to --max_flank flanking genes) is
 aligned to a reference window - the most common arrangement - scoring shared annotation, length
 similarity and relative strand, with a penalty per inserted gene, so the length profile must be
 conserved but genes may be inserted. Unannotated genes take part, matched on length and strand.
@@ -69,7 +71,8 @@ MERGED_MODULE_COLUMNS = ['module', 'source_modules', 'n_source_modules', 'n_anno
                          'median_genes', 'single_cugo_fraction', 'annotations']
 INSTANCE_COLUMNS = ['instance', 'module', 'genome', 'contig', 'copy', 'genome_copies', 'orientation',
                     'start_gene', 'end_gene', 'n_genes', 'n_members', 'n_distinct_members', 'n_inserts',
-                    'n_unannotated_inserts', 'repeated_members', 'n_cugo_units', 'contig_edge', 'nearest_instance',
+                    'n_unannotated_inserts', 'repeated_members', 'n_cugo_units', 'contig_edge', 'genes_before',
+                    'genes_after', 'nearest_instance',
                     'strand_pattern', 'length_profile', 'member_profile']
 GENE_COLUMNS = ['instance', 'module', 'position', 'role', 'seqID', 'gene', 'relative_strand', 'aa_length',
                 'cugo_number', 'COG_ID', 'KEGG_ID', 'Pfam_ID', 'member_key', 'other_modules']
@@ -196,11 +199,13 @@ def merge_modules(labels: dict, triples: Counter, min_overlap: float) -> tuple:
 _WORKER = {}
 
 
-def _init_worker(labels: dict, merged: dict, max_gap: int, min_members: int):
+def _init_worker(labels: dict, merged: dict, max_gap: int, max_flank: int, cugo_border: bool, min_members: int):
     # annotation -> merged modules, per source
     _WORKER['modules'] = {source: {a: merged[label] for a, label in mapping.items() if label in merged}
                           for source, mapping in labels.items()}
     _WORKER['max_gap'] = max_gap
+    _WORKER['max_flank'] = max_flank
+    _WORKER['cugo_border'] = cugo_border
     _WORKER['min_members'] = min_members
 
 
@@ -224,7 +229,7 @@ def _member_key(gene: tuple, module: int) -> str:
 def _contig_instances(genome_id: str, contig: str, genes: list) -> list:
     """Find module instances on one contig. genes: (gene, seqID, aa_length, strand, cugo, COG, KEGG, Pfam, modules)
     in gene order. Returns (module, start index, end index) per instance."""
-    max_gap, min_members = _WORKER['max_gap'], _WORKER['min_members']
+    max_gap, cugo_border, min_members = _WORKER['max_gap'], _WORKER['cugo_border'], _WORKER['min_members']
     positions = defaultdict(list)
     for i, gene in enumerate(genes):
         for module in gene[8]:
@@ -233,7 +238,8 @@ def _contig_instances(genome_id: str, contig: str, genes: list) -> list:
     for module, pos in positions.items():
         run = [pos[0]]
         for p in pos[1:] + [None]:
-            if p is not None and p - run[-1] - 1 <= max_gap:
+            if (p is not None and p - run[-1] - 1 <= max_gap
+                    and not (cugo_border and genes[p][4] != genes[run[-1]][4])):
                 run.append(p)
                 continue
             if len({_member_key(genes[i], module) for i in run}) >= min_members:
@@ -243,16 +249,33 @@ def _contig_instances(genome_id: str, contig: str, genes: list) -> list:
     return found
 
 
+def _edge_reach(max_gap: int, max_flank: int) -> int:
+    """An instance is at a contig end if fewer than this many genes separate them: more of it, or of its
+    flanking genes, could lie beyond that end."""
+    return max(1, max_gap, max_flank)
+
+
 def _instance_rows(genome_id: str, contig: str, genes: list, module: int, run: list) -> tuple:
-    max_gap = _WORKER['max_gap']
+    max_gap, max_flank, cugo_border = _WORKER['max_gap'], _WORKER['max_flank'], _WORKER['cugo_border']
     first, last = run[0], run[-1]
-    lo, hi = max(0, first - max_gap), min(len(genes) - 1, last + max_gap)
+    lo, hi = max(0, first - max_flank), min(len(genes) - 1, last + max_flank)
+    # genes up to the contig end on either side; None if the CUGO unit, and so the instance, ends before it
+    before, after = first, len(genes) - 1 - last
+    if cugo_border:
+        while genes[lo][4] != genes[first][4]:
+            lo += 1
+        while genes[hi][4] != genes[last][4]:
+            hi -= 1
+        before = before if genes[0][4] == genes[first][4] else None
+        after = after if genes[-1][4] == genes[last][4] else None
+    reach = _edge_reach(max_gap, max_flank)
     member_set = set(run)
     plus = sum(1 for i in run if genes[i][3] == '+')
     orientation = '+' if plus >= len(run) - plus else '-'
     indices = list(range(lo, hi + 1))
     if orientation == '-':
         indices.reverse()
+        before, after = after, before
 
     span = [i for i in indices if first <= i <= last]
     keys = [_member_key(genes[i], module) for i in span if i in member_set]
@@ -269,8 +292,8 @@ def _instance_rows(genome_id: str, contig: str, genes: list, module: int, run: l
         'n_unannotated_inserts': sum(1 for i in inserts if all(a == 'NA' for a in genes[i][5:8])),
         'repeated_members': len(keys) - len(set(keys)),
         'n_cugo_units': len({genes[i][4] for i in span}),
-        # fewer than max_gap genes (at least one) between the instance and a contig end
-        'contig_edge': first < max(1, max_gap) or last > len(genes) - 1 - max(1, max_gap),
+        'contig_edge': any(n is not None and n < reach for n in (before, after)),
+        'genes_before': before, 'genes_after': after,
         'strand_pattern': ''.join(relative(genes[i][3]) for i in span),
         'length_profile': ','.join(str(genes[i][2]) for i in span),
         'member_profile': ','.join(_member_key(genes[i], module) if i in member_set else '-' for i in span),
@@ -399,6 +422,17 @@ def _dataset_name(db_path: str, genome_id_list: str = None, taxonomy_list: str =
     return '_'.join(name_parts)
 
 
+def _flank_size(max_gap: int, max_flank: int) -> int:
+    """Check --max_gap and --max_flank, and return the number of flanking genes (default: max_gap)."""
+    if max_gap < 0:
+        raise ValueError('--max_gap must be 0 or larger')
+    if max_flank is None:
+        return max_gap
+    if max_flank < 0:
+        raise ValueError('--max_flank must be 0 or larger')
+    return max_flank
+
+
 def module_instances(db_path: str,
                      cog_nodes: str = None,
                      kegg_nodes: str = None,
@@ -409,6 +443,8 @@ def module_instances(db_path: str,
                      taxonomy_column: str = None,
                      merge_min_overlap: float = 0.3,
                      max_gap: int = 5,
+                     max_flank: int = None,
+                     cugo_border: bool = False,
                      min_instance_members: int = 2,
                      threads: int = 1,
                      force: bool = False) -> tuple:
@@ -422,8 +458,7 @@ def module_instances(db_path: str,
         raise FileNotFoundError(f"Database not found: {db_path}")
     if not 0.0 < merge_min_overlap <= 1.0:
         raise ValueError('--merge_min_overlap must be larger than 0 and at most 1')
-    if max_gap < 0:
-        raise ValueError('--max_gap must be 0 or larger')
+    max_flank = _flank_size(max_gap, max_flank)
     if min_instance_members < 1:
         raise ValueError('--min_instance_members must be at least 1')
     nodes_paths = {source: path for source, path in zip(SOURCES, (cog_nodes, kegg_nodes, pfam_nodes)) if path}
@@ -455,14 +490,16 @@ def module_instances(db_path: str,
                 f"{n_conflict} proteins belong to more than one merged module")
     del triples
 
-    logger.info(f"Step 2: finding module instances (max_gap {max_gap}, "
+    logger.info(f"Step 2: finding module instances (max_gap {max_gap}, max_flank {max_flank}, "
+                f"{'ending at CUGO unit borders, ' if cugo_border else ''}"
                 f"at least {min_instance_members} distinct members)")
     statistics = _InstanceStatistics()
     n_instances = 0
     n_genes = 0
     with ProcessPoolExecutor(max_workers=threads, mp_context=context,
                              initializer=_init_worker,
-                             initargs=(labels, merged, max_gap, min_instance_members)) as executor, \
+                             initargs=(labels, merged, max_gap, max_flank, cugo_border,
+                                       min_instance_members)) as executor, \
             open(instances_path, 'w') as instances_file, open(genes_path, 'w') as genes_file:
         instances_file.write('\t'.join(INSTANCE_COLUMNS) + '\n')
         genes_file.write('\t'.join(GENE_COLUMNS) + '\n')
@@ -472,7 +509,8 @@ def module_instances(db_path: str,
             for batch, (instances, gene_text, n_rows) in zip(batches, _ordered_results(
                     executor, _find_batch_instances, ((db_path, batch) for batch in batches), threads)):
                 frame = pd.DataFrame(instances, columns=INSTANCE_COLUMNS)
-                frame['nearest_instance'] = frame['nearest_instance'].astype('Int64')
+                for column in ('nearest_instance', 'genes_before', 'genes_after'):
+                    frame[column] = frame[column].astype('Int64')
                 frame.to_csv(instances_file, sep='\t', index=False, header=False)
                 statistics.update(frame)
                 n_instances += len(frame)
@@ -727,30 +765,28 @@ def _further_copies(window: pd.DataFrame, flipped: bool, pairs: dict, ref_arrays
     return copies
 
 
-def _unit_windows(genes: pd.DataFrame, unit_tokens: set, max_gap: int, at_contig_edge: set) -> list:
+def _unit_windows(genes: pd.DataFrame, unit_tokens: set, max_gap: int, max_flank: int, contig_ends: dict) -> list:
     """Cut each module instance holding >= MIN_UNIT_MEMBERS distinct unit tokens down to the unit's genes
-    plus up to max_gap flanking genes, oriented on the majority strand of the unit's genes.
+    plus up to max_flank flanking genes, oriented on the majority strand of the unit's genes.
 
-    Returns [(module instance, window DataFrame, truncated, flipped)]: truncated when the window
-    reaches a contig end, flipped when it is reversed relative to the module instance.
-    at_contig_edge: module instances at a contig end; needed for max_gap 0, where no flanking
-    genes show whether the contig continues."""
+    Returns [(module instance, window DataFrame, truncated, flipped)]: truncated when a
+    contig end is so close that the unit could continue beyond it (see _edge_reach), flipped when it
+    is reversed relative to the module instance.
+    contig_ends: module instance -> genes between it and the contig end on either side (NaN: the
+    instance ends at the border of its CUGO unit instead)."""
+    reach = _edge_reach(max_gap, max_flank)
     windows = []
     for instance, group in genes.groupby('instance', sort=False):
         is_unit = group['token'].isin(unit_tokens).to_numpy()
         if len(set(group['token'][is_unit])) < MIN_UNIT_MEMBERS:
             continue
         hits = np.flatnonzero(is_unit)
-        lo, hi = hits[0] - max_gap, hits[-1] + max_gap
-        # the module instance itself was cut short only at a contig end (fewer than max_gap flanking genes)
-        roles = group['role'].to_numpy()
-        lead = int(np.argmax(roles != 'flank')) if (roles != 'flank').any() else 0
-        trail = int(np.argmax(roles[::-1] != 'flank')) if (roles != 'flank').any() else 0
-        truncated_start = lo < 0 and lead < max_gap
-        truncated_end = hi >= len(group) and trail < max_gap
-        if max_gap == 0:
-            truncated_start = instance in at_contig_edge and hits[0] == 0
-            truncated_end = instance in at_contig_edge and hits[-1] == len(group) - 1
+        lo, hi = hits[0] - max_flank, hits[-1] + max_flank
+        # genes from the unit's outer genes to the contig ends; comparisons with NaN are False
+        core = np.flatnonzero(group['role'].to_numpy() != 'flank')
+        before, after = contig_ends[instance]
+        truncated_start = before + hits[0] - core[0] < reach
+        truncated_end = after + core[-1] - hits[-1] < reach
         window = group.iloc[max(0, lo):hi + 1].copy()
         unit_strands = window['relative_strand'][window['token'].isin(unit_tokens)]
         flipped = bool((unit_strands == '<').sum() > (unit_strands == '>').sum())
@@ -768,7 +804,8 @@ def _dominant(values: pd.Series) -> tuple:
     return counts.index[0], counts.iloc[0] / len(values)
 
 
-def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, min_occupancy: float, at_contig_edge: set):
+def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, max_flank: int, min_occupancy: float,
+                contig_ends: dict):
     """Align all windows of a token group to a reference window.
 
     Returns (reference, reference self scores, core positions, occupancy, aligned windows, further
@@ -776,7 +813,7 @@ def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, min_occupancy: f
     aligned: [(module instance, window, contig_edge, flipped, {window row: reference position}, pair scores)];
     further copies have the same form and hold additional matches in the same windows. They do not
     count for the occupancy: every window has one vote on which positions belong to the unit."""
-    windows = _unit_windows(genes, tokens, max_gap, at_contig_edge)
+    windows = _unit_windows(genes, tokens, max_gap, max_flank, contig_ends)
     if not windows:
         return None
     complete = [w for w in windows if not w[2]] or windows
@@ -893,7 +930,7 @@ def _describe_positions(unit_id: str, segment: np.ndarray, occupancy: np.ndarray
 
 
 def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame, max_gap: int,
-                      unit_min_weight: float, min_occupancy: float) -> tuple:
+                      max_flank: int, unit_min_weight: float, min_occupancy: float) -> tuple:
     """Partition one merged module into units and place their instances (worker).
 
     1. tokens: member annotations, split into length classes;
@@ -915,11 +952,12 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
     for token, group in group_of.items():
         groups[group].add(token)
     instance_info = instances.set_index('instance')
-    at_contig_edge = set(instances.loc[instances['contig_edge'].astype(str) == 'True', 'instance'])
+    contig_ends = dict(zip(instances['instance'], zip(pd.to_numeric(instances['genes_before'], errors='coerce'),
+                                                      pd.to_numeric(instances['genes_after'], errors='coerce'))))
 
     candidates = []
     for tokens in groups.values():
-        result = _align_unit(genes, tokens, max_gap, min_occupancy, at_contig_edge)
+        result = _align_unit(genes, tokens, max_gap, max_flank, min_occupancy, contig_ends)
         if result is None:
             continue
         reference, self_scores, core, occupancy, aligned, copies, all_edge = result
@@ -1007,7 +1045,8 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
 
 GENE_DTYPES = {'instance': str, 'seqID': str, 'COG_ID': str, 'KEGG_ID': str, 'Pfam_ID': str,
                'member_key': str, 'other_modules': str, 'role': str, 'relative_strand': str}
-UNIT_INSTANCE_INPUT_COLUMNS = ['instance', 'module', 'genome', 'contig', 'orientation', 'contig_edge']
+UNIT_INSTANCE_INPUT_COLUMNS = ['instance', 'module', 'genome', 'contig', 'orientation', 'genes_before',
+                               'genes_after']
 INSTANCE_DTYPES = {'instance': str, 'genome': str, 'contig': str, 'orientation': str}
 SPLIT_CHUNK_ROWS = 100_000     # rows read at a time when splitting the input tables by module
 
@@ -1026,13 +1065,13 @@ def _split_by_module(path: str, columns: list, dtype: dict, directory: Path, pre
 
 
 def _partition_module_files(module: int, genes_path: Path, instances_path: Path, max_gap: int,
-                            unit_min_weight: float, min_occupancy: float) -> tuple:
+                            max_flank: int, unit_min_weight: float, min_occupancy: float) -> tuple:
     """Read one module's genes and instances and partition it (worker). Returns _partition_module()'s
     tables, with the unit gene rows as TSV text plus their number."""
     genes = pd.read_csv(genes_path, sep='\t', keep_default_na=False, dtype=GENE_DTYPES)
     instances = pd.read_csv(instances_path, sep='\t', keep_default_na=False, dtype=INSTANCE_DTYPES)
     unit_rows, position_rows, instance_rows, gene_rows = _partition_module(
-        module, genes, instances, max_gap, unit_min_weight, min_occupancy)
+        module, genes, instances, max_gap, max_flank, unit_min_weight, min_occupancy)
     return unit_rows, position_rows, instance_rows, _tsv_lines(gene_rows), len(gene_rows)
 
 
@@ -1106,14 +1145,14 @@ def _overlapping_units(unit_overlaps: pd.DataFrame) -> dict:
     return {unit: ','.join(sorted(others, key=_unit_key)) for unit, others in partners.items()}
 
 
-def _check_max_gap(genes_path: str, max_gap: int):
-    """Warn when max_gap differs from the number of flanking genes in the first rows of the instance gene table."""
+def _check_max_flank(genes_path: str, max_flank: int):
+    """Warn when max_flank differs from the number of flanking genes in the first rows of the instance gene table."""
     head = pd.read_csv(genes_path, sep='\t', usecols=['instance', 'position', 'role'], nrows=SPLIT_CHUNK_ROWS)
     flanks = head[head['role'] == 'member'].groupby('instance', sort=False)['position'].min() - 1
     # the last instance may be cut off by nrows, but its first member is still its lowest position read
-    if len(flanks) and flanks.max() != max_gap:
-        logger.warning(f"{genes_path} has up to {flanks.max()} flanking genes per side, but --max_gap is {max_gap}; "
-                       f"use the --max_gap of the cugo_units run that wrote it")
+    if len(flanks) and flanks.max() != max_flank:
+        logger.warning(f"{genes_path} has up to {flanks.max()} flanking genes per side, but --max_flank (default: "
+                       f"--max_gap) is {max_flank}; use the --max_gap and --max_flank of the cugo_units run that wrote it")
 
 
 def partition_units(instances_path: str,
@@ -1121,14 +1160,15 @@ def partition_units(instances_path: str,
                     output_dir: str = None,
                     dataset: str = None,
                     max_gap: int = 5,
+                    max_flank: int = None,
                     unit_min_weight: float = 0.5,
                     min_occupancy: float = 0.5,
                     threads: int = 1,
                     force: bool = False) -> tuple:
     """Step 3: partition every merged module into units and place the unit instances.
 
-    Reads the module instance and instance gene tables of module_instances(); max_gap must be the
-    value used there. Writes <dataset>_units.tsv (unit types), <dataset>_unit_positions.tsv
+    Reads the module instance and instance gene tables of module_instances(); max_gap and
+    max_flank must be the values used there (--cugo_border is read from the tables). Writes <dataset>_units.tsv (unit types), <dataset>_unit_positions.tsv
     (consensus positions), <dataset>_unit_instances.tsv, <dataset>_unit_genes.tsv, and
     <dataset>_unit_overlaps.tsv and <dataset>_module_overlaps.tsv (genes shared by pairs of
     units and of merged modules; a module's genes are those at the positions of its units).
@@ -1142,16 +1182,20 @@ def partition_units(instances_path: str,
         raise ValueError('--unit_min_weight must be larger than 0 and at most 1')
     if not 0.0 < min_occupancy <= 1.0:
         raise ValueError('--min_occupancy must be larger than 0 and at most 1')
+    max_flank = _flank_size(max_gap, max_flank)
     for path in (instances_path, genes_path):
         if not Path(path).is_file():
             raise FileNotFoundError(f"Not found: {path}")
+    missing = set(UNIT_INSTANCE_INPUT_COLUMNS) - set(pd.read_csv(instances_path, sep='\t', nrows=0).columns)
+    if missing:
+        raise ValueError(f"{instances_path} lacks {', '.join(sorted(missing))}; write it again with cugo_units")
     if dataset is None:
         dataset = Path(instances_path).stem.removesuffix('_module_instances')
     paths = {name: ensure_path(output_dir, f'{dataset}_{name}.tsv', force=force)
              for name in UNIT_TABLES}
 
     logger.info("Step 3: partitioning modules into units")
-    _check_max_gap(genes_path, max_gap)
+    _check_max_flank(genes_path, max_flank)
     units, positions = [], []
     n_unit_instances, n_genes = 0, 0
     genomes = set()
@@ -1170,7 +1214,7 @@ def partition_units(instances_path: str,
             genes_file.write('\t'.join(UNIT_GENE_COLUMNS) + '\n')
 
             tasks = ((module, tmp / f'genes_{module}.tsv', tmp / f'instances_{module}.tsv', max_gap,
-                      unit_min_weight, min_occupancy) for module in modules)
+                      max_flank, unit_min_weight, min_occupancy) for module in modules)
             with tqdm(total=len(modules), desc='Partitioning modules', unit='module') as bar:
                 for unit_rows, position_rows, instance_rows, gene_text, n_rows in _ordered_results(
                         executor, _partition_module_files, tasks, threads):
@@ -1221,6 +1265,8 @@ def cugo_units(db_path: str,
                taxonomy_column: str = None,
                merge_min_overlap: float = 0.3,
                max_gap: int = 5,
+               max_flank: int = None,
+               cugo_border: bool = False,
                min_instance_members: int = 2,
                unit_min_weight: float = 0.5,
                min_occupancy: float = 0.5,
@@ -1239,7 +1285,8 @@ def cugo_units(db_path: str,
         db_path=db_path, cog_nodes=cog_nodes, kegg_nodes=kegg_nodes, pfam_nodes=pfam_nodes,
         output_dir=output_dir, genome_id_list=genome_id_list, taxonomy_list=taxonomy_list,
         taxonomy_column=taxonomy_column, merge_min_overlap=merge_min_overlap, max_gap=max_gap,
-        min_instance_members=min_instance_members, threads=threads, force=force)
+        max_flank=max_flank, cugo_border=cugo_border, min_instance_members=min_instance_members,
+        threads=threads, force=force)
     return partition_units(instances_path=instances_path, genes_path=genes_path, output_dir=output_dir,
-                           max_gap=max_gap, unit_min_weight=unit_min_weight, min_occupancy=min_occupancy,
-                           threads=threads, force=force)
+                           max_gap=max_gap, max_flank=max_flank, unit_min_weight=unit_min_weight,
+                           min_occupancy=min_occupancy, threads=threads, force=force)

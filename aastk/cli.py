@@ -289,9 +289,17 @@ def __matrix(group, required=False):
 
 def __max_gap(group, required=False):
     group.add_argument('--max_gap', type=int, default=5, required=required,
-                       help='Maximum number of other genes between two members of a module instance, and number '
-                            'of flanking genes kept on each side; cugo_units_partition needs the value used in '
-                            'the cugo_units run (default: 5)')
+                       help='Maximum number of other genes between two members of a module instance; '
+                            'cugo_units_partition needs the value used in the cugo_units run (default: 5)')
+
+def __max_flank(group, required=False):
+    group.add_argument('--max_flank', type=int, required=required,
+                       help='Maximum number of flanking genes kept on each side of a module instance; '
+                            'cugo_units_partition needs the value used in the cugo_units run (default: --max_gap)')
+
+def __cugo_border(group, required=False):
+    group.add_argument('--cugo_border', action='store_true', required=required,
+                       help='End module instances, and their flanking genes, at the border of the CUGO unit')
 
 def __max_score_max(group, required=False):
     group.add_argument('-u', '--max_score_max', type=int, required=required,
@@ -821,6 +829,8 @@ def get_main_parser():
         with arg_group(parser, 'Optional') as grp:
             __merge_min_overlap(grp)
             __max_gap(grp)
+            __max_flank(grp)
+            __cugo_border(grp)
             __min_instance_members(grp)
             __unit_min_weight(grp)
             __min_occupancy(grp)
@@ -839,6 +849,7 @@ def get_main_parser():
             __unit_min_weight(grp)
             __min_occupancy(grp)
             __max_gap(grp)
+            __max_flank(grp)
             __output(grp)
             __threads(grp)
             __force(grp)
