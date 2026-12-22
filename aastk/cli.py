@@ -137,16 +137,9 @@ def __downstream(group, required=False):
                        help='Number of positions downstream of the target protein')
 
 def __edge_types(group, required=False):
-    group.add_argument('--edge_types', type=str, default='both', choices=['cugo', 'genome', 'both'],
-                       required=required,
-                       help='Edge types to compute: cugo (same or nearby CUGO unit), genome (same genome), '
-                            'or both (default: both)')
-
-def __edge_types_plot(group, required=False):
-    group.add_argument('--edge_types', type=str, default=None, choices=['cugo', 'genome', 'both'],
-                       required=required,
-                       help='Edge types to plot: cugo (same or nearby CUGO unit), genome (same genome), '
-                            'or both (default: cugo for ego, both for heatmap)')
+    group.add_argument('--edge_types', type=str, choices=['cugo', 'genome', 'both'], required=required,
+                       help='Edge types to compute or plot: cugo (same or nearby CUGO unit), genome (same genome), '
+                            'or both')
 
 def __edges_path(group, required=False):
     group.add_argument('--edges_path', type=str, required=required,
@@ -782,9 +775,9 @@ def get_main_parser():
     with subparser(sub_parsers, 'network', 'NETWORK: Annotation co-occurrence network from CUGO units') as parser:
         with arg_group(parser, 'Required arguments') as grp:
             __db_path(grp, required=True)
+            __edge_types(grp, required=True)
         with arg_group(parser, 'Optional') as grp:
             __annotation_source(grp)
-            __edge_types(grp)
             __cugo_range(grp)
             __genome_id_list(grp)
             __taxonomy_list(grp)
@@ -804,11 +797,11 @@ def get_main_parser():
         with arg_group(parser, 'Required arguments') as grp:
             __edges_path(grp, required=True)
             __plot_type(grp, required=True)
+            __edge_types(grp, required=True)
         with arg_group(parser, 'Optional') as grp:
             __annotations(grp)
             __modules(grp)
             __top(grp)
-            __edge_types_plot(grp)
             __weight(grp)
             __min_edge_count(grp)
             __min_weight_high(grp)

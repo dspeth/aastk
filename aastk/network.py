@@ -1096,7 +1096,7 @@ def network_plot(edges_path: str,
                  annotations: list = None,
                  modules: list = None,
                  top: int = 30,
-                 edge_types: str = None,
+                 edge_types: str = 'both',
                  weight: str = 'weight_low',
                  min_edge_count: int = 1,
                  min_weight_high: float = 0.0,
@@ -1112,8 +1112,6 @@ def network_plot(edges_path: str,
              members plus their `top` partners, or of the `top` highest-degree annotations,
              ordered by clustering.
 
-    edge_types defaults to cugo for an ego network, where genome edges would outnumber the
-    genomic neighbourhood, and to both for a heatmap.
     If the node table holds modules (network --partition), nodes are coloured by module.
     Use --top 0 to show only the selected annotations / modules.
     """
@@ -1125,8 +1123,6 @@ def network_plot(edges_path: str,
         raise ValueError('--top must be 0 or larger')
     if not Path(edges_path).is_file():
         raise FileNotFoundError(f"Edge table not found: {edges_path}")
-    if edge_types is None:
-        edge_types = 'cugo' if plot_type == 'ego' else 'both'
     types = _resolve_edge_types(edge_types)
     if plot_type == 'ego':
         if not annotations and not modules:
