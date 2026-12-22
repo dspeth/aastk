@@ -35,12 +35,18 @@ Unit instances are the alignments that match at least two unit positions. Within
 grouped into loci: pieces that share no positions and are split by the assembly (both at contig
 ends) or by an insertion of at most LOCUS_MAX_SPLIT genes form one locus; other instances are
 separate loci (copies).
+
+Units include neighbouring genes, so two units can cover the same genes, also when they come from
+different modules: modules are merged on shared proteins, not on lying next to each other. The
+genes shared by every pair of merged modules and every pair of units are written as tables, and
+pairs that share at least LARGE_OVERLAP of the genes of the smaller one are flagged.
 """
 import logging
 import multiprocessing
 import tempfile
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -499,11 +505,13 @@ SCORE_LENGTH_MIN = -3.0
 SCORE_STRAND_MISMATCH = -2.0
 GAP_PENALTY = 1.0              # per inserted / missing gene
 LOCUS_MAX_SPLIT = 20           # genes between two pieces of one locus on the same contig
+LARGE_OVERLAP = 0.5            # flag pairs sharing at least this fraction of the genes of the smaller one
+OVERLAP_BUCKET_ROWS = 1_000_000   # approximate number of unit genes compared at a time
 
 UNIT_COLUMNS = ['unit', 'module', 'n_positions', 'consensus', 'length_profile', 'strand_pattern', 'cugo_segments',
                 'unannotated_positions', 'instances', 'loci', 'genomes', 'multi_locus_genomes', 'max_loci',
                 'complete_fraction', 'median_completeness', 'median_inserts', 'median_length_deviation',
-                'single_cugo_fraction', 'tokens']
+                'single_cugo_fraction', 'overlapping_units', 'tokens']
 POSITION_COLUMNS = ['unit', 'position', 'label', 'occupancy', 'strand', 'median_length', 'length_q1',
                     'length_q3', 'unannotated_fraction', 'COG_ID', 'COG_fraction', 'KEGG_ID', 'KEGG_fraction',
                     'Pfam_ID', 'Pfam_fraction']
@@ -513,6 +521,7 @@ UNIT_INSTANCE_COLUMNS = ['unit_instance', 'unit', 'module_instance', 'genome', '
                          'length_profile']
 UNIT_GENE_COLUMNS = ['unit_instance', 'unit', 'seqID', 'gene', 'unit_position', 'relative_strand', 'aa_length',
                      'cugo_number', 'COG_ID', 'KEGG_ID', 'Pfam_ID']
+UNIT_TABLES = ['units', 'unit_positions', 'unit_instances', 'unit_genes', 'unit_overlaps', 'module_overlaps']
 
 
 def length_classes(lengths: np.ndarray) -> np.ndarray:
@@ -1015,6 +1024,70 @@ def _unit_key(unit: str) -> tuple:
     return int(module[1:]), int(rank[1:])
 
 
+def _unit_module(unit: str) -> int:
+    return _unit_key(unit)[0]
+
+
+class _Overlaps:
+    """Counts genes per group (unit or merged module) and genes shared by each pair of groups."""
+
+    def __init__(self, name: str, sort_key):
+        self.name = name
+        self.sort_key = sort_key
+        self.size = Counter()
+        self.shared = Counter()
+
+    def update(self, groups: pd.Series, genes: pd.Series):
+        """Add group/gene combinations; all rows of a gene must be in the same call."""
+        frame = pd.DataFrame({'group': groups, 'gene': genes}).drop_duplicates()
+        self.size.update(frame['group'].value_counts().to_dict())
+        for groups_of_gene, n in frame[frame.duplicated('gene', keep=False)].groupby('gene')['group'].agg(
+                lambda g: tuple(sorted(g, key=self.sort_key))).value_counts().items():
+            for pair in combinations(groups_of_gene, 2):
+                self.shared[pair] += n
+
+    def table(self) -> pd.DataFrame:
+        """One row per pair that shares genes, largest overlap (relative to the smaller group) first."""
+        name = self.name
+        rows = [(a, b, self.size[a], self.size[b], n, n / self.size[a], n / self.size[b])
+                for (a, b), n in self.shared.items()]
+        rows.sort(key=lambda r: (-max(r[5], r[6]), -r[4], self.sort_key(r[0]), self.sort_key(r[1])))
+        table = pd.DataFrame(rows, columns=[f'{name}_1', f'{name}_2', 'genes_1', 'genes_2', 'shared_genes',
+                                            'fraction_1', 'fraction_2'])
+        table['large_overlap'] = table[['fraction_1', 'fraction_2']].max(axis=1) >= LARGE_OVERLAP
+        return table
+
+
+def _find_overlaps(unit_genes_path: str, n_genes: int, directory: Path) -> tuple:
+    """Compare the genes at unit positions (not inserts) between units and between merged modules.
+
+    The unit genes are first split into temporary files by gene, so that all rows of a gene are
+    compared together without holding the table in memory. Returns (unit overlaps, module overlaps)."""
+    n_buckets = 1 + n_genes // OVERLAP_BUCKET_ROWS
+    for chunk in pd.read_csv(unit_genes_path, sep='\t', usecols=['unit', 'seqID', 'unit_position'], dtype=str,
+                             chunksize=SPLIT_CHUNK_ROWS):
+        chunk = chunk.loc[chunk['unit_position'] != 'insert', ['unit', 'seqID']]
+        bucket = pd.util.hash_array(chunk['seqID'].to_numpy(dtype=object)) % n_buckets
+        for b, group in chunk.groupby(bucket):
+            group.to_csv(directory / f'overlap_{b}.tsv', sep='\t', index=False, header=False, mode='a')
+
+    units, modules = _Overlaps('unit', _unit_key), _Overlaps('module', int)
+    for path in sorted(directory.glob('overlap_*.tsv')):
+        genes = pd.read_csv(path, sep='\t', names=['unit', 'seqID'], dtype=str)
+        units.update(genes['unit'], genes['seqID'])
+        modules.update(genes['unit'].map({u: _unit_module(u) for u in genes['unit'].unique()}), genes['seqID'])
+    return units.table(), modules.table()
+
+
+def _overlapping_units(unit_overlaps: pd.DataFrame) -> dict:
+    """{unit: comma-separated units with which it has a large overlap}."""
+    partners = defaultdict(list)
+    for pair in unit_overlaps[unit_overlaps['large_overlap']].itertuples():
+        partners[pair.unit_1].append(pair.unit_2)
+        partners[pair.unit_2].append(pair.unit_1)
+    return {unit: ','.join(sorted(others, key=_unit_key)) for unit, others in partners.items()}
+
+
 def _check_max_gap(genes_path: str, max_gap: int):
     """Warn when max_gap differs from the number of flanking genes in the first rows of the instance gene table."""
     head = pd.read_csv(genes_path, sep='\t', usecols=['instance', 'position', 'role'], nrows=SPLIT_CHUNK_ROWS)
@@ -1038,7 +1111,9 @@ def partition_units(instances_path: str,
 
     Reads the module instance and instance gene tables of module_instances(); max_gap must be the
     value used there. Writes <dataset>_units.tsv (unit types), <dataset>_unit_positions.tsv
-    (consensus positions), <dataset>_unit_instances.tsv and <dataset>_unit_genes.tsv.
+    (consensus positions), <dataset>_unit_instances.tsv, <dataset>_unit_genes.tsv, and
+    <dataset>_unit_overlaps.tsv and <dataset>_module_overlaps.tsv (genes shared by pairs of
+    units and of merged modules; a module's genes are those at the positions of its units).
 
     Memory: the input tables are split into one temporary file per module (next to the output),
     each worker reads only its own module, at most TASKS_PER_THREAD modules per thread are in
@@ -1055,7 +1130,7 @@ def partition_units(instances_path: str,
     if dataset is None:
         dataset = Path(instances_path).stem.removesuffix('_module_instances')
     paths = {name: ensure_path(output_dir, f'{dataset}_{name}.tsv', force=force)
-             for name in ('units', 'unit_positions', 'unit_instances', 'unit_genes')}
+             for name in UNIT_TABLES}
 
     logger.info("Step 3: partitioning modules into units")
     _check_max_gap(genes_path, max_gap)
@@ -1092,7 +1167,13 @@ def partition_units(instances_path: str,
                     n_genes += n_rows
                     bar.update(1)
 
+        logger.info("Comparing units and modules for shared genes")
+        unit_overlaps, module_overlaps = _find_overlaps(paths['unit_genes'], n_genes, tmp)
+
+    unit_overlaps.to_csv(paths['unit_overlaps'], sep='\t', index=False, float_format='%.4f')
+    module_overlaps.to_csv(paths['module_overlaps'], sep='\t', index=False, float_format='%.4f')
     units = pd.DataFrame(units, columns=UNIT_COLUMNS)
+    units['overlapping_units'] = units['unit'].map(_overlapping_units(unit_overlaps))
     units = units.iloc[sorted(range(len(units)), key=lambda i: _unit_key(units['unit'].iloc[i]))]
     units.to_csv(paths['units'], sep='\t', index=False, float_format='%.4f')
     positions = pd.DataFrame(positions, columns=POSITION_COLUMNS)
@@ -1104,6 +1185,9 @@ def partition_units(instances_path: str,
                 f"({units['n_positions'].median() if len(units) else 0:g} positions median, "
                 f"{int(units['unannotated_positions'].gt(0).sum())} with unannotated positions); "
                 f"{n_unit_instances} unit instances in {len(genomes)} genomes")
+    logger.info(f"{int(units['overlapping_units'].notna().sum())} units share at least {LARGE_OVERLAP:.0%} of the genes "
+                f"of the smaller unit with another unit ({int(unit_overlaps['large_overlap'].sum())} pairs of units, "
+                f"{int(module_overlaps['large_overlap'].sum())} pairs of modules)")
     for name, path in paths.items():
         logger.info(f"Wrote {path}")
     return tuple(paths.values())
@@ -1131,7 +1215,7 @@ def cugo_units(db_path: str,
         raise ValueError('--min_occupancy must be larger than 0 and at most 1')
     # fail on existing step 3 output before the steps 1-2 run
     dataset = _dataset_name(db_path, genome_id_list, taxonomy_list)
-    for name in ('units', 'unit_positions', 'unit_instances', 'unit_genes'):
+    for name in UNIT_TABLES:
         ensure_path(output_dir, f'{dataset}_{name}.tsv', force=force)
     _, instances_path, genes_path = module_instances(
         db_path=db_path, cog_nodes=cog_nodes, kegg_nodes=kegg_nodes, pfam_nodes=pfam_nodes,
