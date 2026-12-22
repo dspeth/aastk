@@ -29,6 +29,8 @@ def print_help():
     pasr_select    Select target sequences from pasr run based on bsr and score cutoffs
     casm_select    Select cluster(s) from casm analysis, and retrieve sequences
     cugo_select    Select genomic position from cugo analysis and retrieve sequences
+    cugo_units_partition
+                   Repeat the last step of cugo_units (partition modules into units) with other settings
     filter         Filter sequence dataset to remove non-homologous sequences
     list_metadata  List available metadata
 
@@ -37,8 +39,6 @@ def print_help():
     casm_plot      Scatterplot of sequences with tSNE coordinates as axes
     cugo_plot      Consensus genomic context plot of annotation, length, and transmembrane segments
     network_plot   Ego network or clustered heatmap of an annotation co-occurrence network
-    cugo_units_partition
-                   Repeat the last step of cugo_units (partition modules into units) with other settings
 
   Database utilities
     database       Construct an SQL database from amino acid fasta sequences and associated metadata

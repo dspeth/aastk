@@ -110,6 +110,10 @@ def _check_sources(labels: dict, triples: Counter):
 # ======================================
 # Step 1: merge modules across sources
 # ======================================
+# annotation columns of protein_data in the order of SOURCES; a missing annotation (NULL) is read as 'NA'
+ANNOTATION_SELECT = ', '.join(f"COALESCE({source}_ID, 'NA')" for source in SOURCES)
+
+
 def _count_triples(db_path: str, genome_ids: list) -> Counter:
     """Count (COG_ID, KEGG_ID, Pfam_ID) combinations of proteins in a batch of genomes (worker)."""
     triples = Counter()
@@ -117,7 +121,7 @@ def _count_triples(db_path: str, genome_ids: list) -> Counter:
     try:
         for genome_id in genome_ids:
             triples.update(conn.execute(
-                "SELECT COG_ID, KEGG_ID, Pfam_ID FROM protein_data WHERE seqID >= ? AND seqID < ?",
+                f"SELECT {ANNOTATION_SELECT} FROM protein_data WHERE seqID >= ? AND seqID < ?",
                 (f'{genome_id}___', f'{genome_id}__`')))
     finally:
         conn.close()
@@ -290,8 +294,8 @@ def _tsv_lines(rows: list) -> str:
 def _find_batch_instances(db_path: str, genome_ids: list) -> tuple:
     """Find module instances in a batch of genomes (worker).
     Returns (instances, instance gene rows as TSV text, number of gene rows)."""
-    query = """
-        SELECT seqID, parent_ID, aa_length, strand, cugo_number, COG_ID, KEGG_ID, Pfam_ID
+    query = f"""
+        SELECT seqID, parent_ID, aa_length, strand, cugo_number, {ANNOTATION_SELECT}
         FROM protein_data WHERE seqID >= ? AND seqID < ?
     """
     instances, gene_rows = [], []
@@ -599,27 +603,31 @@ def _unit_partition(members: pd.DataFrame, unit_min_weight: float) -> dict:
     return {name: c for name, c in zip(names, component) if sizes[c] >= 2}
 
 
-def _score_matrix(a: dict, b: dict) -> np.ndarray:
-    """Gene x gene match scores from annotations, length and relative strand."""
+def _match_scores(a: dict, b: dict) -> np.ndarray:
+    """Gene x gene match scores from annotations and length (see _strand_scores for the strand)."""
     shared = np.zeros((len(a['length']), len(b['length'])), dtype=bool)
     conflict = np.zeros_like(shared)
     for source in SOURCES:
         x = a[source][:, None]
         y = b[source][None, :]
-        both = (x != 'NA') & (y != 'NA')
+        both = (x != NO_ANNOTATION) & (y != NO_ANNOTATION)
         same = both & (x == y)
-        # genes with several annotations ('A!!!B') match on any of them
-        several_a = np.array([ANNOTATION_SEPARATOR in value for value in a[source]], dtype=bool)
-        several_b = np.array([ANNOTATION_SEPARATOR in value for value in b[source]], dtype=bool)
-        for i, j in np.argwhere(both & ~same & (several_a[:, None] | several_b[None, :])):
-            same[i, j] = not set(split_annotation(a[source][i])).isdisjoint(split_annotation(b[source][j]))
+        several = a[f'{source}_several'][:, None] | b[f'{source}_several'][None, :]
+        if several.any():
+            # genes with several annotations ('A!!!B') match on any of them
+            for i, j in np.argwhere(both & ~same & several):
+                same[i, j] = not set(split_annotation(a[f'{source}_ID'][i])).isdisjoint(
+                    split_annotation(b[f'{source}_ID'][j]))
         shared |= same
         conflict |= both & ~same
     score = np.where(shared, SCORE_SHARED_ANNOTATION, np.where(conflict, SCORE_CONFLICTING_ANNOTATION, 0.0))
     ratio = np.abs(a['log_length'][:, None] - b['log_length'][None, :])
     score += np.clip(SCORE_LENGTH_MAX - SCORE_LENGTH_SLOPE * ratio, SCORE_LENGTH_MIN, SCORE_LENGTH_MAX)
-    score += np.where(a['strand'][:, None] == b['strand'][None, :], 0.0, SCORE_STRAND_MISMATCH)
     return score
+
+
+def _strand_scores(a_strand: np.ndarray, b_strand: np.ndarray) -> np.ndarray:
+    return np.where(a_strand[:, None] == b_strand[None, :], 0.0, SCORE_STRAND_MISMATCH)
 
 
 def _local_alignment(score: np.ndarray) -> tuple:
@@ -659,8 +667,18 @@ def _local_alignment(score: np.ndarray) -> tuple:
     return best, pairs[::-1]
 
 
+# integer code per annotation, as comparing numbers is much faster than comparing text; filled as needed
+NO_ANNOTATION = 0
+_ANNOTATION_CODES = {'NA': NO_ANNOTATION}
+
+
 def _window_arrays(window: pd.DataFrame) -> dict:
-    arrays = {source: window[f'{source}_ID'].to_numpy(dtype=object) for source in SOURCES}
+    arrays = {}
+    for source in SOURCES:
+        ids = window[f'{source}_ID'].to_numpy(dtype=object)
+        arrays[f'{source}_ID'] = ids
+        arrays[source] = np.array([_ANNOTATION_CODES.setdefault(i, len(_ANNOTATION_CODES)) for i in ids], dtype=np.int64)
+        arrays[f'{source}_several'] = np.array([ANNOTATION_SEPARATOR in i for i in ids], dtype=bool)
     arrays['length'] = window['aa_length'].to_numpy(dtype=float)
     arrays['log_length'] = np.log2(arrays['length'])
     arrays['strand'] = window['relative_strand'].to_numpy(dtype=object)
@@ -679,11 +697,11 @@ def _align_window(window: pd.DataFrame, ref_arrays: dict) -> tuple:
 
     Returns (window as aligned, reversed, {window row: reference position}, pair scores)."""
     arrays = _window_arrays(window)
-    score = _score_matrix(arrays, ref_arrays)
+    match = _match_scores(arrays, ref_arrays)
+    score = match + _strand_scores(arrays['strand'], ref_arrays['strand'])
     best, pairs = _local_alignment(score)
-    reverse_arrays = {name: values[::-1] for name, values in arrays.items()}
-    reverse_arrays['strand'] = np.where(reverse_arrays['strand'] == '>', '<', '>')
-    reverse_score = _score_matrix(reverse_arrays, ref_arrays)
+    reverse_strand = np.where(arrays['strand'][::-1] == '>', '<', '>')
+    reverse_score = match[::-1] + _strand_scores(reverse_strand, ref_arrays['strand'])
     reverse_best, reverse_pairs = _local_alignment(reverse_score)
     is_reversed = reverse_best > best
     if is_reversed:
@@ -770,7 +788,7 @@ def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, min_occupancy: f
     candidates = sorted((w for w in complete if signature(w[1]) == common), key=lambda w: (len(w[1]), w[0]))
     reference = candidates[len(candidates) // 2][1]
     ref_arrays = _window_arrays(reference)
-    self_scores = np.diag(_score_matrix(ref_arrays, ref_arrays))
+    self_scores = np.diag(_match_scores(ref_arrays, ref_arrays))
 
     aligned, copies = [], []
     occupancy = np.zeros(len(reference))
