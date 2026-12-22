@@ -235,6 +235,10 @@ def __include_taxonomy(group, required=False):
     group.add_argument('--include_taxonomy', action='store_true', required=required,
                        help='Include taxonomy metadata in output')
 
+def __instance_genes_path(group, required=False):
+    group.add_argument('--instance_genes_path', type=str, required=required,
+                       help='Path to instance gene table (<dataset>_instance_genes.tsv from aastk cugo_units)')
+
 def __iterations(group, required=False):
     group.add_argument('-i', '--iterations', type=int, default=500, required=required,
                        help='Number of tSNE embedding iterations (default: 500)')
@@ -293,7 +297,8 @@ def __matrix(group, required=False):
 def __max_gap(group, required=False):
     group.add_argument('--max_gap', type=int, default=5, required=required,
                        help='Maximum number of other genes between two members of a module instance, and number '
-                            'of flanking genes kept on each side (default: 5)')
+                            'of flanking genes kept on each side; cugo_units_partition needs the value used in '
+                            'the cugo_units run (default: 5)')
 
 def __max_score_max(group, required=False):
     group.add_argument('-u', '--max_score_max', type=int, required=required,
@@ -342,6 +347,10 @@ def __min_weight_low(group, required=False):
                        help='Minimum weight_low (smaller of the two co-occurrence fractions) '
                             'for an edge to be written (default: 0)')
 
+
+def __module_instances_path(group, required=False):
+    group.add_argument('--module_instances_path', type=str, required=required,
+                       help='Path to module instance table (<dataset>_module_instances.tsv from aastk cugo_units)')
 
 def __modules(group, required=False):
     group.add_argument('--modules', type=int, nargs='+', required=required,
@@ -825,6 +834,18 @@ def get_main_parser():
             __genome_id_list(grp)
             __taxonomy_list(grp)
             __taxonomy_column(grp)
+            __output(grp)
+            __threads(grp)
+            __force(grp)
+
+    with subparser(sub_parsers, 'cugo_units_partition', 'Repeat the last step of cugo_units (partition modules into units) with other settings') as parser:
+        with arg_group(parser, 'Required arguments') as grp:
+            __module_instances_path(grp, required=True)
+            __instance_genes_path(grp, required=True)
+        with arg_group(parser, 'Optional') as grp:
+            __unit_min_weight(grp)
+            __min_occupancy(grp)
+            __max_gap(grp)
             __output(grp)
             __threads(grp)
             __force(grp)

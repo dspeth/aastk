@@ -5,7 +5,7 @@ Step 1 - merge modules: modules from COG, KEGG and Pfam networks (`aastk network
 are merged when they label the same proteins. Two source modules are linked when the proteins
 they share make up at least --merge_min_overlap of the smaller module; merged modules are the
 connected components of these links. A protein whose labels fall in different merged modules
-is a member of each of them.
+is a member of each of them. A protein with several COGs ('A!!!B') has the label of each.
 
 Step 2 - module instances: every contig is walked in gene order (gene_callers_id) and the
 proteins of each merged module are grouped into instances: runs of members separated by at
@@ -26,10 +26,12 @@ For each group, every instance window (the group's genes plus up to --max_gap fl
 aligned to a reference window - the most common arrangement - scoring shared annotation, length
 similarity and relative strand, with a penalty per inserted gene, so the length profile must be
 conserved but genes may be inserted. Unannotated genes take part, matched on length and strand.
+Windows are aligned in both directions. Genes left over on either side of the best alignment are
+aligned again, so further copies of the unit in the same window are found too.
 Reference positions present in at least --min_occupancy of the windows that do not reach a contig
 end form the unit; the unit is cut where neighbouring positions are rarely found together.
 
-Unit instances are the windows that match at least two unit positions. Within a genome they are
+Unit instances are the alignments that match at least two unit positions. Within a genome they are
 grouped into loci: pieces that share no positions and are split by the assembly (both at contig
 ends) or by an insertion of at most LOCUS_MAX_SPLIT genes form one locus; other instances are
 separate loci (copies).
@@ -37,9 +39,8 @@ separate loci (copies).
 import logging
 import multiprocessing
 import tempfile
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -48,14 +49,14 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from tqdm import tqdm
 
-from aastk.network import _connect_readonly, select_genomes
+from aastk.network import (ANNOTATION_SEPARATOR, _connect_readonly, _ordered_results, select_genomes,
+                           split_annotation)
 from aastk.util import ensure_path
 
 logger = logging.getLogger(__name__)
 
 SOURCES = ['COG', 'KEGG', 'Pfam']
 GENOMES_PER_TASK = 25
-TASKS_PER_THREAD = 2           # tasks submitted but not yet written, per thread (bounds memory)
 
 MERGED_MODULE_COLUMNS = ['module', 'source_modules', 'n_source_modules', 'n_annotations', 'member_proteins',
                          'instance_members', 'instances', 'genomes', 'multi_instance_genomes', 'max_instances',
@@ -93,7 +94,7 @@ def _check_sources(labels: dict, triples: Counter):
     """Warn when a node table's annotations hardly occur in its database column (swapped inputs)."""
     for source, mapping in labels.items():
         column = SOURCES.index(source)
-        seen = {triple[column] for triple in triples}
+        seen = {annotation for triple in triples for annotation in split_annotation(triple[column])}
         found = sum(1 for annotation in mapping if annotation in seen)
         if found < 0.5 * len(mapping):
             logger.warning(f"Only {found} of {len(mapping)} {source} module annotations occur in the "
@@ -118,8 +119,9 @@ def _count_triples(db_path: str, genome_ids: list) -> Counter:
 
 
 def _protein_labels(labels: dict, triple: tuple) -> list:
-    return [labels[source][annotation] for source, annotation in zip(SOURCES, triple)
-            if source in labels and annotation in labels[source]]
+    """Distinct source modules of a protein, given its (COG_ID, KEGG_ID, Pfam_ID)."""
+    return list(dict.fromkeys(labels[source][annotation] for source, value in zip(SOURCES, triple) if source in labels
+                              for annotation in split_annotation(value) if annotation in labels[source]))
 
 
 def merge_modules(labels: dict, triples: Counter, min_overlap: float) -> tuple:
@@ -134,7 +136,9 @@ def merge_modules(labels: dict, triples: Counter, min_overlap: float) -> tuple:
         size.update({label: count for label in found})
         for i in range(len(found)):
             for j in range(i + 1, len(found)):
-                shared[tuple(sorted((found[i], found[j])))] += count
+                # modules of one source share proteins only through multi-COG proteins; these do not merge them
+                if found[i].split(':')[0] != found[j].split(':')[0]:
+                    shared[tuple(sorted((found[i], found[j])))] += count
 
     # source modules whose annotations never occur in the selected genomes are left out
     names = sorted(size)
@@ -192,18 +196,19 @@ def _init_worker(labels: dict, merged: dict, max_gap: int, min_members: int):
 
 def _gene_modules(cog: str, kegg: str, pfam: str) -> tuple:
     found = set()
-    for source, annotation in zip(SOURCES, (cog, kegg, pfam)):
-        module = _WORKER['modules'].get(source, {}).get(annotation)
-        if module is not None:
-            found.add(module)
+    for source, value in zip(SOURCES, (cog, kegg, pfam)):
+        modules = _WORKER['modules'].get(source, {})
+        found.update(modules[annotation] for annotation in split_annotation(value) if annotation in modules)
     return tuple(sorted(found))
 
 
 def _member_key(gene: tuple, module: int) -> str:
     """Identity of a member gene within its module: its annotations that belong to the module."""
-    parts = [annotation for source, annotation in zip(SOURCES, gene[5:8])
-             if _WORKER['modules'].get(source, {}).get(annotation) == module]
-    return '/'.join(parts)
+    parts = []
+    for source, value in zip(SOURCES, gene[5:8]):
+        modules = _WORKER['modules'].get(source, {})
+        parts.append(ANNOTATION_SEPARATOR.join(a for a in split_annotation(value) if modules.get(a) == module))
+    return '/'.join(part for part in parts if part)
 
 
 def _contig_instances(genome_id: str, contig: str, genes: list) -> list:
@@ -254,7 +259,8 @@ def _instance_rows(genome_id: str, contig: str, genes: list, module: int, run: l
         'n_unannotated_inserts': sum(1 for i in inserts if all(a == 'NA' for a in genes[i][5:8])),
         'repeated_members': len(keys) - len(set(keys)),
         'n_cugo_units': len({genes[i][4] for i in span}),
-        'contig_edge': first < max_gap or last > len(genes) - 1 - max_gap,
+        # fewer than max_gap genes (at least one) between the instance and a contig end
+        'contig_edge': first < max(1, max_gap) or last > len(genes) - 1 - max(1, max_gap),
         'strand_pattern': ''.join(relative(genes[i][3]) for i in span),
         'length_profile': ','.join(str(genes[i][2]) for i in span),
         'member_profile': ','.join(_member_key(genes[i], module) if i in member_set else '-' for i in span),
@@ -320,21 +326,6 @@ def _find_batch_instances(db_path: str, genome_ids: list) -> tuple:
 
 def _batches(genome_ids: list) -> list:
     return [genome_ids[i:i + GENOMES_PER_TASK] for i in range(0, len(genome_ids), GENOMES_PER_TASK)]
-
-
-def _ordered_results(executor, function, tasks, threads: int):
-    """Yield function(*task) for each task in task order, with at most TASKS_PER_THREAD tasks per
-    thread submitted but not yet yielded. Unlike executor.map, which submits every task at once,
-    finished results cannot pile up while the caller is still writing earlier ones, so memory does
-    not grow with the number of tasks."""
-    window = max(1, threads) * TASKS_PER_THREAD
-    tasks = iter(tasks)
-    pending = deque(executor.submit(function, *task) for task in islice(tasks, window))
-    while pending:
-        result = pending.popleft().result()
-        for task in islice(tasks, 1):
-            pending.append(executor.submit(function, *task))
-        yield result
 
 
 class _InstanceStatistics:
@@ -582,7 +573,8 @@ def _unit_partition(members: pd.DataFrame, unit_min_weight: float) -> dict:
         for i in range(len(tokens)):
             for j in range(i + 1, len(tokens)):
                 a, b = (i, j) if tokens[i] < tokens[j] else (j, i)
-                arrangement = (positions[a] < positions[b], strands[a] == strands[b])
+                # order as read along a's strand, so an arrangement and its reverse complement are the same
+                arrangement = ((positions[a] < positions[b]) == (strands[a] == '>'), strands[a] == strands[b])
                 arrangements[(tokens[a], tokens[b])][arrangement] += 1
 
     names = sorted(frequent)
@@ -606,8 +598,14 @@ def _score_matrix(a: dict, b: dict) -> np.ndarray:
         x = a[source][:, None]
         y = b[source][None, :]
         both = (x != 'NA') & (y != 'NA')
-        shared |= both & (x == y)
-        conflict |= both & (x != y)
+        same = both & (x == y)
+        # genes with several annotations ('A!!!B') match on any of them
+        several_a = np.array([ANNOTATION_SEPARATOR in value for value in a[source]], dtype=bool)
+        several_b = np.array([ANNOTATION_SEPARATOR in value for value in b[source]], dtype=bool)
+        for i, j in np.argwhere(both & ~same & (several_a[:, None] | several_b[None, :])):
+            same[i, j] = not set(split_annotation(a[source][i])).isdisjoint(split_annotation(b[source][j]))
+        shared |= same
+        conflict |= both & ~same
     score = np.where(shared, SCORE_SHARED_ANNOTATION, np.where(conflict, SCORE_CONFLICTING_ANNOTATION, 0.0))
     ratio = np.abs(a['log_length'][:, None] - b['log_length'][None, :])
     score += np.clip(SCORE_LENGTH_MAX - SCORE_LENGTH_SLOPE * ratio, SCORE_LENGTH_MIN, SCORE_LENGTH_MAX)
@@ -660,12 +658,56 @@ def _window_arrays(window: pd.DataFrame) -> dict:
     return arrays
 
 
-def _unit_windows(genes: pd.DataFrame, unit_tokens: set, max_gap: int) -> list:
+def _reverse(window: pd.DataFrame) -> pd.DataFrame:
+    """The window read from the other strand."""
+    window = window.iloc[::-1].copy()
+    window['relative_strand'] = window['relative_strand'].map({'>': '<', '<': '>'})
+    return window
+
+
+def _align_window(window: pd.DataFrame, ref_arrays: dict) -> tuple:
+    """Align a window to the reference in the direction that scores best (the given one if equal).
+
+    Returns (window as aligned, reversed, {window row: reference position}, pair scores)."""
+    arrays = _window_arrays(window)
+    score = _score_matrix(arrays, ref_arrays)
+    best, pairs = _local_alignment(score)
+    reverse_arrays = {name: values[::-1] for name, values in arrays.items()}
+    reverse_arrays['strand'] = np.where(reverse_arrays['strand'] == '>', '<', '>')
+    reverse_score = _score_matrix(reverse_arrays, ref_arrays)
+    reverse_best, reverse_pairs = _local_alignment(reverse_score)
+    is_reversed = reverse_best > best
+    if is_reversed:
+        window, score, pairs = _reverse(window), reverse_score, reverse_pairs
+    return window, is_reversed, dict(pairs), {i: score[i, j] for i, j in pairs}
+
+
+def _further_copies(window: pd.DataFrame, flipped: bool, pairs: dict, ref_arrays: dict, tokens: set) -> list:
+    """Align the genes on either side of an alignment again, until fewer than MIN_UNIT_MEMBERS distinct
+    unit tokens are left or matched. Returns [(window, flipped, pairs, pair scores)]."""
+    if not pairs:
+        return []
+    copies = []
+    for rest in (window.iloc[:min(pairs)], window.iloc[max(pairs) + 1:]):
+        if len(set(rest['token']) & tokens) < MIN_UNIT_MEMBERS:
+            continue
+        copy, is_reversed, copy_pairs, pair_scores = _align_window(rest, ref_arrays)
+        if len({copy['token'].iloc[i] for i in copy_pairs} & tokens) < MIN_UNIT_MEMBERS:
+            continue
+        copy_flipped = flipped != is_reversed
+        copies.append((copy, copy_flipped, copy_pairs, pair_scores))
+        copies += _further_copies(copy, copy_flipped, copy_pairs, ref_arrays, tokens)
+    return copies
+
+
+def _unit_windows(genes: pd.DataFrame, unit_tokens: set, max_gap: int, at_contig_edge: set) -> list:
     """Cut each module instance holding >= MIN_UNIT_MEMBERS distinct unit tokens down to the unit's genes
     plus up to max_gap flanking genes, oriented on the majority strand of the unit's genes.
 
     Returns [(module instance, window DataFrame, truncated, flipped)]: truncated when the window
-    reaches a contig end, flipped when it is reversed relative to the module instance."""
+    reaches a contig end, flipped when it is reversed relative to the module instance.
+    at_contig_edge: module instances at a contig end; needed for max_gap 0, where no flanking
+    genes show whether the contig continues."""
     windows = []
     for instance, group in genes.groupby('instance', sort=False):
         is_unit = group['token'].isin(unit_tokens).to_numpy()
@@ -679,12 +721,14 @@ def _unit_windows(genes: pd.DataFrame, unit_tokens: set, max_gap: int) -> list:
         trail = int(np.argmax(roles[::-1] != 'flank')) if (roles != 'flank').any() else 0
         truncated_start = lo < 0 and lead < max_gap
         truncated_end = hi >= len(group) and trail < max_gap
+        if max_gap == 0:
+            truncated_start = instance in at_contig_edge and hits[0] == 0
+            truncated_end = instance in at_contig_edge and hits[-1] == len(group) - 1
         window = group.iloc[max(0, lo):hi + 1].copy()
         unit_strands = window['relative_strand'][window['token'].isin(unit_tokens)]
         flipped = bool((unit_strands == '<').sum() > (unit_strands == '>').sum())
         if flipped:
-            window = window.iloc[::-1].copy()
-            window['relative_strand'] = window['relative_strand'].map({'>': '<', '<': '>'})
+            window = _reverse(window)
         windows.append((instance, window, truncated_start or truncated_end, flipped))
     return windows
 
@@ -697,12 +741,15 @@ def _dominant(values: pd.Series) -> tuple:
     return counts.index[0], counts.iloc[0] / len(values)
 
 
-def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, min_occupancy: float):
+def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, min_occupancy: float, at_contig_edge: set):
     """Align all windows of a token group to a reference window.
 
-    Returns (reference, reference self scores, core positions, occupancy, aligned windows) or None.
-    aligned: [(module instance, window, contig_edge, flipped, {window row: reference position}, pair scores)]."""
-    windows = _unit_windows(genes, tokens, max_gap)
+    Returns (reference, reference self scores, core positions, occupancy, aligned windows, further
+    copies, whether all windows are truncated) or None.
+    aligned: [(module instance, window, contig_edge, flipped, {window row: reference position}, pair scores)];
+    further copies have the same form and hold additional matches in the same windows. They do not
+    count for the occupancy: every window has one vote on which positions belong to the unit."""
+    windows = _unit_windows(genes, tokens, max_gap, at_contig_edge)
     if not windows:
         return None
     complete = [w for w in windows if not w[2]] or windows
@@ -716,18 +763,21 @@ def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, min_occupancy: f
     ref_arrays = _window_arrays(reference)
     self_scores = np.diag(_score_matrix(ref_arrays, ref_arrays))
 
-    aligned = []
+    aligned, copies = [], []
     occupancy = np.zeros(len(reference))
     for instance, window, edge, flipped in windows:
-        score = _score_matrix(_window_arrays(window), ref_arrays)
-        _, pairs = _local_alignment(score)
-        aligned.append((instance, window, edge, flipped, dict(pairs), {i: score[i, j] for i, j in pairs}))
+        window, is_reversed, pairs, pair_scores = _align_window(window, ref_arrays)
+        flipped = flipped != is_reversed
+        aligned.append((instance, window, edge, flipped, pairs, pair_scores))
+        copies += [(instance, copy, edge, copy_flipped, copy_pairs, copy_scores) for
+                   copy, copy_flipped, copy_pairs, copy_scores in
+                   _further_copies(window, flipped, pairs, ref_arrays, tokens)]
         if not edge or complete is windows:
-            for _, j in pairs:
+            for j in pairs.values():
                 occupancy[j] += 1
     occupancy /= len(complete)
     core = np.flatnonzero(occupancy >= min_occupancy)
-    return reference, self_scores, core, occupancy, aligned, complete is windows
+    return reference, self_scores, core, occupancy, aligned, copies, complete is windows
 
 
 def _segments(core: np.ndarray, aligned: list, all_edge: bool, unit_min_weight: float) -> list:
@@ -826,7 +876,7 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
        min_occupancy of the complete windows form the core, unannotated positions included;
     4. the core is cut where neighbouring positions are rarely found together; each segment of
        two or more positions is a unit, and each window matching two or more of its positions a
-       unit instance.
+       unit instance; further copies in a window must match two or more of its member annotations.
 
     Returns (unit rows, position rows, unit instance rows, unit gene rows)."""
     genes = genes.sort_values(['instance', 'position']).reset_index(drop=True)
@@ -838,13 +888,14 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
     for token, group in group_of.items():
         groups[group].add(token)
     instance_info = instances.set_index('instance')
+    at_contig_edge = set(instances.loc[instances['contig_edge'].astype(str) == 'True', 'instance'])
 
     candidates = []
     for tokens in groups.values():
-        result = _align_unit(genes, tokens, max_gap, min_occupancy)
+        result = _align_unit(genes, tokens, max_gap, min_occupancy, at_contig_edge)
         if result is None:
             continue
-        reference, self_scores, core, occupancy, aligned, all_edge = result
+        reference, self_scores, core, occupancy, aligned, copies, all_edge = result
         if len(core) < 2:
             continue
         for segment in _segments(core, aligned, all_edge, unit_min_weight):
@@ -854,6 +905,10 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
                 hits = [(i, segment_index[j]) for i, j in sorted(pairs.items()) if j in segment_index]
                 if len(hits) >= 2:
                     placed.append((instance, window, edge, flipped, hits, pair_scores))
+            for instance, window, edge, flipped, pairs, pair_scores in copies:
+                hits = [(i, segment_index[j]) for i, j in sorted(pairs.items()) if j in segment_index]
+                if len({window['token'].iloc[i] for i, _ in hits} & tokens) >= MIN_UNIT_MEMBERS:
+                    placed.append((instance, window, edge, flipped, hits, pair_scores))
             if placed:
                 candidates.append((reference, self_scores, segment, occupancy, placed))
 
@@ -861,7 +916,7 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
     candidates.sort(key=lambda c: (-len(c[4]), str(c[0]['gene'].iloc[c[2][0]])))
     unit_rows, position_rows, instance_rows, gene_rows = [], [], [], []
     for rank, (reference, self_scores, segment, occupancy, placed) in enumerate(candidates, start=1):
-        unit_id = f'{module}.{rank}'
+        unit_id = f'M{module}_U{rank}'
         reference_lengths = reference['aa_length'].to_numpy()[segment]
         reference_score = self_scores[segment].sum()
         matched = defaultdict(list)
@@ -897,7 +952,7 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
         frame = pd.DataFrame(records).sort_values(['genome', 'contig', 'start_gene']).reset_index(drop=True)
         frame['locus'] = _assign_loci(frame)
         frame['genome_loci'] = frame.groupby('genome')['locus'].transform('max')
-        frame['unit_instance'] = (frame['genome'] + '_U' + unit_id + '_'
+        frame['unit_instance'] = (frame['genome'] + '_' + unit_id + '_'
                                   + (frame.groupby('genome').cumcount() + 1).astype(str))
         per_genome = frame.groupby('genome')['genome_loci'].first()
         unit_rows.append({
@@ -925,7 +980,7 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
 
 GENE_DTYPES = {'instance': str, 'seqID': str, 'COG_ID': str, 'KEGG_ID': str, 'Pfam_ID': str,
                'member_key': str, 'other_modules': str, 'role': str, 'relative_strand': str}
-UNIT_INSTANCE_INPUT_COLUMNS = ['instance', 'module', 'genome', 'contig', 'orientation']
+UNIT_INSTANCE_INPUT_COLUMNS = ['instance', 'module', 'genome', 'contig', 'orientation', 'contig_edge']
 INSTANCE_DTYPES = {'instance': str, 'genome': str, 'contig': str, 'orientation': str}
 SPLIT_CHUNK_ROWS = 100_000     # rows read at a time when splitting the input tables by module
 
@@ -955,8 +1010,19 @@ def _partition_module_files(module: int, genes_path: Path, instances_path: Path,
 
 
 def _unit_key(unit: str) -> tuple:
-    module, rank = unit.split('.')
-    return int(module), int(rank)
+    """Sort key of a unit name: 'M12_U3' -> (12, 3)."""
+    module, rank = unit.split('_')
+    return int(module[1:]), int(rank[1:])
+
+
+def _check_max_gap(genes_path: str, max_gap: int):
+    """Warn when max_gap differs from the number of flanking genes in the first rows of the instance gene table."""
+    head = pd.read_csv(genes_path, sep='\t', usecols=['instance', 'position', 'role'], nrows=SPLIT_CHUNK_ROWS)
+    flanks = head[head['role'] == 'member'].groupby('instance', sort=False)['position'].min() - 1
+    # the last instance may be cut off by nrows, but its first member is still its lowest position read
+    if len(flanks) and flanks.max() != max_gap:
+        logger.warning(f"{genes_path} has up to {flanks.max()} flanking genes per side, but --max_gap is {max_gap}; "
+                       f"use the --max_gap of the cugo_units run that wrote it")
 
 
 def partition_units(instances_path: str,
@@ -987,11 +1053,12 @@ def partition_units(instances_path: str,
         if not Path(path).is_file():
             raise FileNotFoundError(f"Not found: {path}")
     if dataset is None:
-        dataset = Path(instances_path).name.replace('_module_instances.tsv', '')
+        dataset = Path(instances_path).stem.removesuffix('_module_instances')
     paths = {name: ensure_path(output_dir, f'{dataset}_{name}.tsv', force=force)
              for name in ('units', 'unit_positions', 'unit_instances', 'unit_genes')}
 
     logger.info("Step 3: partitioning modules into units")
+    _check_max_gap(genes_path, max_gap)
     units, positions = [], []
     n_unit_instances, n_genes = 0, 0
     genomes = set()

@@ -37,6 +37,8 @@ def print_help():
     casm_plot      Scatterplot of sequences with tSNE coordinates as axes
     cugo_plot      Consensus genomic context plot of annotation, length, and transmembrane segments
     network_plot   Ego network or clustered heatmap of an annotation co-occurrence network
+    cugo_units_partition
+                   Repeat the last step of cugo_units (partition modules into units) with other settings
 
   Database utilities
     database       Construct an SQL database from amino acid fasta sequences and associated metadata
@@ -73,7 +75,7 @@ def main():
     from aastk.db.export import export_fasta, export_by_metadata
     from aastk.db.gene_family import gene_family
     from aastk.network import network, network_plot
-    from aastk.cugo_units import cugo_units
+    from aastk.cugo_units import cugo_units, partition_units
 
     output_dir = getattr(args, 'output', getattr(args, 'output_dir', None))
     logger = logger_setup(silent=args.silent, output_dir=output_dir)
@@ -376,6 +378,18 @@ def main():
                 merge_min_overlap=args.merge_min_overlap,
                 max_gap=args.max_gap,
                 min_instance_members=args.min_instance_members,
+                unit_min_weight=args.unit_min_weight,
+                min_occupancy=args.min_occupancy,
+                threads=args.threads,
+                force=args.force
+            )
+
+        elif args.subparser_name == 'cugo_units_partition':
+            partition_units(
+                instances_path=args.module_instances_path,
+                genes_path=args.instance_genes_path,
+                output_dir=args.output,
+                max_gap=args.max_gap,
                 unit_min_weight=args.unit_min_weight,
                 min_occupancy=args.min_occupancy,
                 threads=args.threads,
