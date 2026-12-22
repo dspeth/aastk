@@ -139,8 +139,14 @@ def __downstream(group, required=False):
 def __edge_types(group, required=False):
     group.add_argument('--edge_types', type=str, default='both', choices=['cugo', 'genome', 'both'],
                        required=required,
-                       help='Edge types to compute or plot: cugo (same or nearby CUGO unit), genome (same genome), '
+                       help='Edge types to compute: cugo (same or nearby CUGO unit), genome (same genome), '
                             'or both (default: both)')
+
+def __edge_types_plot(group, required=False):
+    group.add_argument('--edge_types', type=str, default=None, choices=['cugo', 'genome', 'both'],
+                       required=required,
+                       help='Edge types to plot: cugo (same or nearby CUGO unit), genome (same genome), '
+                            'or both (default: cugo for ego, both for heatmap)')
 
 def __edges_path(group, required=False):
     group.add_argument('--edges_path', type=str, required=required,
@@ -373,17 +379,17 @@ def __perplexity(group, required=False):
 def __partition(group, required=False):
     group.add_argument('--partition', action='store_true', required=required,
                        help='Partition annotations into modules: connected components of the cugo edges that pass '
-                            '--partition_min_edge_count and --partition_min_weight_low')
+                            '--partition_min_edge_count, --partition_min_weight_low and --min_weight_high')
 
 def __partition_min_edge_count(group, required=False):
     group.add_argument('--partition_min_edge_count', type=int, default=None, required=required,
                        help='Minimum count (smaller of source_count/target_count) for a cugo edge to join '
-                            'annotations into a module (default: --min_edge_count)')
+                            'annotations into a module (default: 5, or --min_edge_count if higher)')
 
 def __partition_min_weight_low(group, required=False):
     group.add_argument('--partition_min_weight_low', type=float, default=None, required=required,
                        help='Minimum weight_low for a cugo edge to join annotations into a module '
-                            '(default: --min_weight_low)')
+                            '(default: 0.5, or --min_weight_low if higher)')
 
 def __plot_type(group, required=False):
     group.add_argument('--plot_type', type=str, choices=['ego', 'heatmap'], required=required,
@@ -793,7 +799,7 @@ def get_main_parser():
             __annotations(grp)
             __modules(grp)
             __top(grp)
-            __edge_types(grp)
+            __edge_types_plot(grp)
             __weight(grp)
             __min_edge_count(grp)
             __min_weight_high(grp)

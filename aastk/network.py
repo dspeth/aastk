@@ -8,6 +8,9 @@ Nodes are annotation IDs (COG, KEGG or Pfam). Two edge types link them:
           CUGO unit is identified by (genome, contig, cugo_number).
 - genome: the annotations occur in the same genome.
 
+A protein with several annotations of one source (stored as 'A!!!B') counts for each of them.
+Annotations found together only within a single protein are not linked by a cugo edge.
+
 Each edge carries, for both of its annotations, the number of that annotation's occurrences
 (CUGO units for cugo edges, genomes for genome edges) that have the other annotation as
 partner, and that number as a fraction of all its occurrences. weight_high and weight_low
@@ -17,8 +20,9 @@ import logging
 import multiprocessing
 import re
 import sqlite3
-from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ProcessPoolExecutor
+from itertools import islice
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
@@ -42,9 +46,14 @@ logger = logging.getLogger(__name__)
 
 SQL_BATCH_SIZE = 900
 GENOMES_PER_TASK = 50
+TASKS_PER_THREAD = 2           # tasks submitted but not yet consumed, per thread (bounds memory)
+ANNOTATION_SEPARATOR = '!!!'   # joins the annotations of a protein that has several from one source
 GENOME_MATRIX_CHUNK = 1000
 # genome co-occurrence counts are accumulated in float32, which is exact up to 2**24
 MAX_GENOMES = 2 ** 24
+# default thresholds for cugo edges that form modules (raised to the edge filters if those are stricter)
+PARTITION_MIN_EDGE_COUNT = 5
+PARTITION_MIN_WEIGHT_LOW = 0.5
 
 EDGE_TYPES = ['cugo', 'genome']
 EDGE_COLUMNS = ['source', 'target', 'edge_type', 'source_count', 'target_count',
@@ -67,6 +76,26 @@ def _read_list(path: str) -> list:
         return [line.strip() for line in f if line.strip()]
 
 
+def split_annotation(annotation: str) -> tuple:
+    """Return the distinct annotations of a protein: 'A!!!B' -> ('A', 'B')."""
+    return tuple(dict.fromkeys(annotation.split(ANNOTATION_SEPARATOR)))
+
+
+def _ordered_results(executor, function, tasks, threads: int):
+    """Yield function(*task) for each task in task order, with at most TASKS_PER_THREAD tasks per
+    thread submitted but not yet yielded. Unlike executor.map, which submits every task at once,
+    finished results cannot pile up while the caller is still processing earlier ones, so memory
+    does not grow with the number of tasks."""
+    window = max(1, threads) * TASKS_PER_THREAD
+    tasks = iter(tasks)
+    pending = deque(executor.submit(function, *task) for task in islice(tasks, window))
+    while pending:
+        result = pending.popleft().result()
+        for task in islice(tasks, 1):
+            pending.append(executor.submit(function, *task))
+        yield result
+
+
 def _resolve_edge_types(edge_types: str) -> list:
     if edge_types == 'both':
         return list(EDGE_TYPES)
@@ -85,7 +114,8 @@ def _validate_filters(min_edge_count: int, min_weight_high: float, min_weight_lo
 
 def _partition_filters(partition: bool, types: list, min_edge_count: int, min_weight_low: float,
                        partition_min_edge_count: int, partition_min_weight_low: float) -> tuple:
-    """Check the partition options; return the partition thresholds (defaulting to the edge filters)."""
+    """Check the partition options; return the partition thresholds. The defaults are raised to the
+    edge filters where those are stricter, so by default modules rest on written edges only."""
     if not partition:
         if partition_min_edge_count is not None or partition_min_weight_low is not None:
             raise ValueError('--partition_min_edge_count and --partition_min_weight_low need --partition')
@@ -93,9 +123,9 @@ def _partition_filters(partition: bool, types: list, min_edge_count: int, min_we
     if 'cugo' not in types:
         raise ValueError('--partition uses cugo edges; it needs --edge_types cugo or both')
     if partition_min_edge_count is None:
-        partition_min_edge_count = min_edge_count
+        partition_min_edge_count = max(PARTITION_MIN_EDGE_COUNT, min_edge_count)
     if partition_min_weight_low is None:
-        partition_min_weight_low = min_weight_low
+        partition_min_weight_low = max(PARTITION_MIN_WEIGHT_LOW, min_weight_low)
     if partition_min_edge_count < 1:
         raise ValueError('--partition_min_edge_count must be at least 1')
     if not 0.0 <= partition_min_weight_low <= 1.0:
@@ -144,6 +174,16 @@ def select_genomes(db_path: str,
     return genomes
 
 
+def _single_protein_pairs(proteins: list) -> set:
+    """Annotation pairs (both directions) of a CUGO unit that occur together in one protein only.
+    proteins: the annotations of each protein in the unit."""
+    if all(len(annotations) == 1 for annotations in proteins):
+        return set()
+    n_proteins = Counter(a for annotations in proteins for a in annotations)
+    return {(a, b) for annotations in proteins for a in annotations for b in annotations
+            if a != b and n_proteins[a] == 1 and n_proteins[b] == 1}
+
+
 def _count_genome_batch(db_path: str,
                         genome_ids: list,
                         annotation_column: str,
@@ -178,15 +218,17 @@ def _count_genome_batch(db_path: str,
     conn = _connect_readonly(db_path)
     try:
         for genome_id in genome_ids:
-            units = defaultdict(set)
+            unit_proteins = defaultdict(list)
             for parent_id, cugo_number, annotation in conn.execute(
                     query, (f'{genome_id}___', f'{genome_id}__`')):
-                counts['node_protein'][annotation] += 1
-                units[(parent_id, cugo_number)].add(annotation)
+                annotations = split_annotation(annotation)
+                counts['node_protein'].update(annotations)
+                unit_proteins[(parent_id, cugo_number)].append(annotations)
 
-            if not units:
+            if not unit_proteins:
                 counts['empty_genomes'] += 1
                 continue
+            units = {unit: set().union(*proteins) for unit, proteins in unit_proteins.items()}
 
             genome_annotations = set()
             for annotations in units.values():
@@ -201,15 +243,17 @@ def _count_genome_batch(db_path: str,
             if cugo_edges:
                 genome_pairs = set()
                 for (parent_id, cugo_number), annotations in units.items():
-                    # neighbourhood: this unit plus cugo_range units on either side on the same contig
-                    neighbourhood = set(annotations)
+                    # cugo_range units on either side on the same contig
+                    nearby = set()
                     for offset in range(1, cugo_range + 1):
-                        neighbourhood.update(units.get((parent_id, cugo_number - offset), ()))
-                        neighbourhood.update(units.get((parent_id, cugo_number + offset), ()))
+                        nearby.update(units.get((parent_id, cugo_number - offset), ()))
+                        nearby.update(units.get((parent_id, cugo_number + offset), ()))
+                    neighbourhood = annotations | nearby
+                    same_protein = _single_protein_pairs(unit_proteins[(parent_id, cugo_number)])
                     # an annotation is never its own partner, so there are no self-loops
                     for a in annotations:
                         for b in neighbourhood:
-                            if a != b:
+                            if a != b and (b in nearby or (a, b) not in same_protein):
                                 counts['cugo_directed'][(a, b)] += 1
                                 genome_pairs.add((a, b) if a < b else (b, a))
                 counts['cugo_pair_genomes'].update(genome_pairs)
@@ -293,12 +337,9 @@ def cooccurrence(db_path: str,
 
     # spawn rather than fork: the main process runs BLAS (genome matrix) while workers are started
     with ProcessPoolExecutor(max_workers=threads, mp_context=multiprocessing.get_context('spawn')) as executor:
-        futures = {executor.submit(_count_genome_batch, db_path, batch, annotation_column,
-                                   cugo_range, cugo_edges, genome_edges): len(batch)
-                   for batch in batches}
+        tasks = ((db_path, batch, annotation_column, cugo_range, cugo_edges, genome_edges) for batch in batches)
         with tqdm(total=len(genome_ids), desc=f"Counting {annotation_source} co-occurrence", unit='genome') as bar:
-            for future in as_completed(futures):
-                result = future.result()
+            for batch, result in zip(batches, _ordered_results(executor, _count_genome_batch, tasks, threads)):
                 genome_sets = result.pop('genome_sets')
                 if genome_matrix is not None:
                     genome_matrix.add(genome_sets)
@@ -310,7 +351,7 @@ def cooccurrence(db_path: str,
                             totals[key].update(value)
                         else:
                             totals[key] += value
-                bar.update(futures[future])
+                bar.update(len(batch))
 
     if genome_matrix is not None:
         totals['genome_names'], totals['genome_matrix'] = genome_matrix.result()
@@ -505,10 +546,11 @@ def write_network(counts: dict,
     with per-edge-type degrees computed from the edges that are written.
 
     With partition, annotations are split into modules: the connected components of the cugo
-    edges with min(source_count, target_count) >= partition_min_edge_count and
-    weight_low >= partition_min_weight_low (by default the edge filters). These thresholds are
-    independent of the edge filters: a strict partition can be combined with a permissive
-    edge table. Modules are added to the nodes (module, module_size), to the written cugo
+    edges with min(source_count, target_count) >= partition_min_edge_count,
+    weight_low >= partition_min_weight_low and weight_high >= min_weight_high. The first two
+    default to PARTITION_MIN_EDGE_COUNT and PARTITION_MIN_WEIGHT_LOW, or to the edge filters if
+    those are stricter; when given they are independent of the edge filters, so a strict
+    partition can be combined with a permissive edge table. Modules are added to the nodes (module, module_size), to the written cugo
     edges that were used for the partition (module), and written as a module table.
     """
     _validate_filters(min_edge_count, min_weight_high, min_weight_low)
@@ -529,7 +571,8 @@ def write_network(counts: dict,
         min_count = np.minimum(edges['source_count'], edges['target_count'])
         in_partition = ((edges['edge_type'] == 'cugo')
                         & (min_count >= partition_min_edge_count)
-                        & (edges['weight_low'] >= partition_min_weight_low))
+                        & (edges['weight_low'] >= partition_min_weight_low)
+                        & (edges['weight_high'] >= min_weight_high))
         module, modules = cugo_modules(edges[in_partition])
         edges['module'] = edges['source'].map(module).where(in_partition).astype('Int64')
 
@@ -701,8 +744,21 @@ def load_edges(edges_path: str,
     return edges
 
 
+def _default_nodes_path(edges_path: str) -> str:
+    """Node table that `network` writes next to an edge table; None if the edge table has another name."""
+    edges_path = Path(edges_path)
+    suffix = '_network_edges.tsv'
+    if not edges_path.name.endswith(suffix):
+        return None
+    return str(edges_path.with_name(edges_path.name[:-len(suffix)] + '_network_nodes.tsv'))
+
+
 def load_nodes(nodes_path: str) -> pd.DataFrame:
-    if not nodes_path or not Path(nodes_path).is_file():
+    if not nodes_path:
+        logger.warning('The edge table is not named <dataset>_network_edges.tsv, so its node table cannot be found; '
+                       'plotting without node sizes and modules (use --nodes_path to give the node table)')
+        return None
+    if not Path(nodes_path).is_file():
         logger.warning(f"Node table not found ({nodes_path}); plotting without node sizes and modules")
         return None
     nodes = pd.read_csv(nodes_path, sep='\t', dtype={'annotation': str}).set_index('annotation')
@@ -1040,7 +1096,7 @@ def network_plot(edges_path: str,
                  annotations: list = None,
                  modules: list = None,
                  top: int = 30,
-                 edge_types: str = 'both',
+                 edge_types: str = None,
                  weight: str = 'weight_low',
                  min_edge_count: int = 1,
                  min_weight_high: float = 0.0,
@@ -1056,6 +1112,8 @@ def network_plot(edges_path: str,
              members plus their `top` partners, or of the `top` highest-degree annotations,
              ordered by clustering.
 
+    edge_types defaults to cugo for an ego network, where genome edges would outnumber the
+    genomic neighbourhood, and to both for a heatmap.
     If the node table holds modules (network --partition), nodes are coloured by module.
     Use --top 0 to show only the selected annotations / modules.
     """
@@ -1067,6 +1125,8 @@ def network_plot(edges_path: str,
         raise ValueError('--top must be 0 or larger')
     if not Path(edges_path).is_file():
         raise FileNotFoundError(f"Edge table not found: {edges_path}")
+    if edge_types is None:
+        edge_types = 'cugo' if plot_type == 'ego' else 'both'
     types = _resolve_edge_types(edge_types)
     if plot_type == 'ego':
         if not annotations and not modules:
@@ -1076,7 +1136,7 @@ def network_plot(edges_path: str,
     _validate_filters(min_edge_count, min_weight_high, min_weight_low)
 
     if nodes_path is None:
-        nodes_path = str(edges_path).replace('_network_edges.tsv', '_network_nodes.tsv')
+        nodes_path = _default_nodes_path(edges_path)
     nodes = load_nodes(nodes_path)
     selection = list(annotations or [])
     if modules:
