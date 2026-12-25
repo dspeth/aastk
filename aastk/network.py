@@ -172,16 +172,41 @@ def _partition_filters(partition: bool, types: list, min_edge_count: int, min_we
     return partition_min_edge_count, partition_min_weight_low
 
 
+def _protein_genomes(conn) -> list:
+    """Return the IDs of all genomes that have proteins in the database, in seqID order.
+
+    seqIDs are <genome ID>___<gene number>. Jumps from the first protein of one genome to that of the next
+    through the primary key, so there is one index lookup per genome instead of a scan of all proteins.
+    """
+    genomes, start = [], ''
+    while row := conn.execute("SELECT seqID FROM protein_data WHERE seqID >= ? ORDER BY seqID LIMIT 1",
+                              (start,)).fetchone():
+        genome_id, separator, _ = row[0].rpartition('___')
+        if separator:
+            genomes.append(genome_id)
+            start = f'{genome_id}__`'   # '`' follows '_', so this sorts after all proteins of the genome
+        else:
+            start = row[0] + '\0'   # not a <genome ID>___<gene number> seqID: go to the next one
+    return genomes
+
+
+def _has_proteins(conn, genome_id: str) -> bool:
+    """Return whether the genome has any proteins in the database."""
+    return conn.execute("SELECT 1 FROM protein_data WHERE seqID >= ? AND seqID < ? LIMIT 1",
+                        (f'{genome_id}___', f'{genome_id}__`')).fetchone() is not None
+
+
 def select_genomes(db_path: str,
                    genome_id_list: str = None,
                    taxonomy_list: str = None,
                    taxonomy_column: str = None) -> list:
     """Return the genome IDs to include, optionally restricted by genome ID and/or taxon lists.
 
-    Starts from all genomes in genome_data. With a taxonomy list, keeps the genomes whose taxon at rank
-    taxonomy_column is in the list (queried in batches of SQL_BATCH_SIZE values); with a genome ID list,
-    keeps the genomes in that list. Requested genomes that are not available are skipped with a warning,
-    and an empty selection raises a RuntimeError.
+    Starts from all genomes in genome_data. That table is only filled from metadata (taxonomy, culture
+    collection, environment), so without a taxonomy list the genomes that only have proteins are added.
+    With a taxonomy list, keeps the genomes whose taxon at rank taxonomy_column is in the list (queried in
+    batches of SQL_BATCH_SIZE values); with a genome ID list, keeps the genomes in that list. Requested
+    genomes that are not available are skipped with a warning, and an empty selection raises a RuntimeError.
     """
     if bool(taxonomy_list) != bool(taxonomy_column):
         raise ValueError("--taxonomy_list and --taxonomy_column must be provided together")
@@ -189,6 +214,7 @@ def select_genomes(db_path: str,
         raise ValueError(f"Invalid taxonomy_column '{taxonomy_column}'. "
                          f"Must be one of: {', '.join(TAXONOMY_RANKS)}")
 
+    requested = set(_read_list(genome_id_list)) if genome_id_list else None
     conn = _connect_readonly(db_path)
     try:
         genomes = [row[0] for row in conn.execute("SELECT genome_ID FROM genome_data ORDER BY genome_ID")]
@@ -203,14 +229,22 @@ def select_genomes(db_path: str,
                     f"SELECT genome_ID FROM genome_data WHERE {taxonomy_column} IN ({placeholders})", batch))
             genomes = [g for g in genomes if g in matched]
             logger.info(f"{len(genomes)} genomes match {len(taxa)} {taxonomy_column} value(s)")
+        else:
+            known = set(genomes)
+            if requested is None:
+                added = [g for g in _protein_genomes(conn) if g not in known]
+            else:
+                added = [g for g in requested - known if _has_proteins(conn, g)]
+            if added:
+                logger.info(f"{len(added)} genomes have proteins but no metadata in genome_data; including them")
+                genomes = sorted(genomes + added)
     finally:
         conn.close()
 
-    if genome_id_list:
-        requested = set(_read_list(genome_id_list))
+    if requested is not None:
         missing = requested - set(genomes)
         if missing:
-            logger.warning(f"{len(missing)} genome ID(s) from {genome_id_list} are not in genome_data "
+            logger.warning(f"{len(missing)} genome ID(s) from {genome_id_list} are not in the database "
                            f"(or excluded by the taxonomy filter) and are skipped")
         genomes = [g for g in genomes if g in requested]
 
@@ -1135,13 +1169,13 @@ def plot_ego_network(edges: pd.DataFrame,
                      top: int,
                      weight: str,
                      title: str,
-                     plot_path: str):
+                     plot_paths: list):
     """Plot the given annotations and their top partners, with all edges among them.
 
     Selects the partners with the strongest edges, places the annotations with _stress_layout using
     1 - strongest weight as distance, so strongly linked annotations sit close together, and draws the
     edges and nodes. Line width shows the weight, line colour the edge type, node size the protein count
-    and node colour the module.
+    and node colour the module. The figure is saved to each of plot_paths (one per file format).
     """
     # ===============================
     # Select annotations and their edges
@@ -1248,7 +1282,8 @@ def plot_ego_network(edges: pd.DataFrame,
     ax.set_aspect('equal')
     ax.margins(0.08)
     ax.axis('off')
-    plt.savefig(plot_path, dpi=300, bbox_inches='tight')
+    for plot_path in plot_paths:
+        plt.savefig(plot_path, dpi=300, bbox_inches='tight')
     plt.close(fig)
 
 
@@ -1477,8 +1512,7 @@ def network_plot(edges_path: str,
     described = list(annotations or []) + [f'module {m}' for m in dict.fromkeys(modules or [])]
     if plot_type == 'ego':
         title = f"{dataset}: ego network of {', '.join(described)} ({weight})"
-        for plot_path in plot_paths:
-            plot_ego_network(edges, nodes, selection, top, weight, title, plot_path)
+        plot_ego_network(edges, nodes, selection, top, weight, title, plot_paths)
     else:
         names, matrix, _ = heatmap_data(edges, selection, top, edge_types, weight)
         title = f"{dataset}: {'/'.join(types)} {weight}, {len(names)} annotations"

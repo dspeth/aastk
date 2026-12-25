@@ -413,12 +413,14 @@ def _find_batch_instances(db_path: str, genome_ids: list) -> tuple:
     For each genome, reads the genes, sorts them by contig and gene number, finds the instances on every
     contig (_contig_instances) and describes them (_instance_rows). The instances of each module are then
     numbered within the genome, and the distance to the closest other instance on the same contig is added.
+    Proteins without a contig, length or strand (e.g. only known from TMHMM results) are left out.
 
     Returns (instances, instance gene rows as TSV text, number of gene rows).
     """
     query = f"""
         SELECT seqID, parent_ID, aa_length, strand, cugo_number, {ANNOTATION_SELECT}
         FROM protein_data WHERE seqID >= ? AND seqID < ?
+        AND parent_ID IS NOT NULL AND aa_length IS NOT NULL AND strand IS NOT NULL
     """
     instances, gene_rows = [], []
     conn = _connect_readonly(db_path)
@@ -1691,6 +1693,8 @@ def _unit_members(unit_genes_path: str):
     done, pending = set(), None
     for chunk in pd.read_csv(unit_genes_path, sep='\t', usecols=['unit', 'seqID', 'unit_position'], dtype=str,
                              keep_default_na=False, chunksize=SPLIT_CHUNK_ROWS):
+        if chunk.empty:   # a table without units is read as one empty chunk
+            continue
         if pending is not None:
             chunk = pd.concat([pending, chunk])
         if done & set(chunk['unit']):
@@ -1744,17 +1748,16 @@ def export_unit_sequences(db_path: str,
             raise FileNotFoundError(f"Not found: {path}")
     directory = _sequences_dir(output_dir, Path(unit_genes_path).stem.removesuffix('_unit_genes'))
     _check_export_dir(directory, force)
-    n_units = len({unit for chunk in pd.read_csv(unit_genes_path, sep='\t', usecols=['unit'], dtype=str,
-                                                 chunksize=SPLIT_CHUNK_ROWS) for unit in chunk['unit'].unique()})
 
-    n_files, n_sequences, n_missing = 0, 0, 0
+    n_units, n_files, n_sequences, n_missing = 0, 0, 0, 0
     conn = _connect_readonly(db_path)
     try:
         # ===============================
         # Check the database and remove an earlier export
         # ===============================
         # find out that the database does not fit the table before an earlier export is removed
-        head = pd.read_csv(unit_genes_path, sep='\t', usecols=['seqID'], dtype=str, nrows=SEQUENCE_BATCH)
+        head = pd.read_csv(unit_genes_path, sep='\t', usecols=['unit', 'seqID', 'unit_position'], dtype=str,
+                           nrows=SEQUENCE_BATCH)
         if len(head) and not _read_sequences(conn, head['seqID'].tolist()):
             raise ValueError(f"{db_path} has none of the sequences of the first {len(head)} genes in "
                              f"{unit_genes_path}; use the database of the cugo_units run")
@@ -1771,8 +1774,8 @@ def export_unit_sequences(db_path: str,
         # Write one FASTA file per unit position
         # ===============================
         directory.mkdir(parents=True, exist_ok=True)
-        for unit, members in tqdm(_unit_members(unit_genes_path), total=n_units, desc='Exporting unit sequences',
-                                  unit='unit'):
+        for unit, members in tqdm(_unit_members(unit_genes_path), desc='Exporting unit sequences', unit='unit'):
+            n_units += 1
             unit_dir = directory / unit
             unit_dir.mkdir(exist_ok=True)
             for position, group in members.groupby('unit_position', sort=False):
