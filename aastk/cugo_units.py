@@ -68,6 +68,9 @@ from aastk.util import decompress_sequence, ensure_path
 
 logger = logging.getLogger(__name__)
 
+# ======================================
+# Settings and table columns
+# ======================================
 SOURCES = ['COG', 'KEGG', 'Pfam']
 GENOMES_PER_TASK = 25
 
@@ -87,7 +90,13 @@ GENE_COLUMNS = ['instance', 'module', 'position', 'role', 'seqID', 'gene', 'rela
 # Input: node tables with modules
 # ======================================
 def load_source_modules(nodes_paths: dict) -> dict:
-    """Read {source: nodes TSV} and return {source: {annotation: 'source:module'}}."""
+    """Read the modules of each annotation source from the node tables of `aastk network --partition`.
+
+    Reads {source: nodes TSV}, skips annotations without a module and labels every other annotation with
+    its source and module number, so modules of different sources cannot be confused.
+
+    Returns {source: {annotation: 'source:module'}}.
+    """
     if not nodes_paths:
         raise ValueError('Give at least one node table (--cog_nodes, --kegg_nodes, --pfam_nodes)')
     labels = {}
@@ -105,7 +114,11 @@ def load_source_modules(nodes_paths: dict) -> dict:
 
 
 def _check_sources(labels: dict, triples: Counter):
-    """Warn when a node table's annotations hardly occur in its database column (swapped inputs)."""
+    """Warn when a node table seems to belong to another annotation source (swapped inputs).
+
+    Collects the annotations that occur in the database column of each source, and warns when fewer than
+    half of the annotations in the node table of that source are among them.
+    """
     for source, mapping in labels.items():
         column = SOURCES.index(source)
         seen = {annotation for triple in triples for annotation in split_annotation(triple[column])}
@@ -123,7 +136,11 @@ ANNOTATION_SELECT = ', '.join(f"COALESCE({source}_ID, 'NA')" for source in SOURC
 
 
 def _count_triples(db_path: str, genome_ids: list) -> Counter:
-    """Count (COG_ID, KEGG_ID, Pfam_ID) combinations of proteins in a batch of genomes (worker)."""
+    """Count the (COG_ID, KEGG_ID, Pfam_ID) combinations of the proteins in a batch of genomes (worker).
+
+    Reads each genome with a range scan on the primary key. Merging modules only needs to know how many
+    proteins have each combination, and there are far fewer combinations than proteins.
+    """
     triples = Counter()
     conn = _connect_readonly(db_path)
     try:
@@ -137,16 +154,28 @@ def _count_triples(db_path: str, genome_ids: list) -> Counter:
 
 
 def _protein_labels(labels: dict, triple: tuple) -> list:
-    """Distinct source modules of a protein, given its (COG_ID, KEGG_ID, Pfam_ID)."""
+    """Return the distinct source modules of a protein, given its (COG_ID, KEGG_ID, Pfam_ID).
+
+    Splits each value into its annotations and looks up the module of each; annotations without a module
+    are left out.
+    """
     return list(dict.fromkeys(labels[source][annotation] for source, value in zip(SOURCES, triple) if source in labels
                               for annotation in split_annotation(value) if annotation in labels[source]))
 
 
 def merge_modules(labels: dict, triples: Counter, min_overlap: float) -> tuple:
-    """Merge source modules that label the same proteins.
+    """Merge the modules of different annotation sources that label the same proteins.
+
+    Counts the proteins of every source module and of every pair of source modules from different sources.
+    Two modules are linked when the proteins they share make up at least min_overlap of the smaller one;
+    the merged modules are the connected components of these links. They are numbered 1, 2, ... by
+    decreasing number of member proteins.
 
     Returns ({source module: merged module}, merged module table without instance statistics).
-    Merged modules are numbered 1, 2, ... by decreasing number of member proteins."""
+    """
+    # ===============================
+    # Count proteins per module and pair of modules
+    # ===============================
     size = Counter()      # proteins per source module
     shared = Counter()    # proteins per pair of source modules
     for triple, count in triples.items():
@@ -158,6 +187,9 @@ def merge_modules(labels: dict, triples: Counter, min_overlap: float) -> tuple:
                 if found[i].split(':')[0] != found[j].split(':')[0]:
                     shared[tuple(sorted((found[i], found[j])))] += count
 
+    # ===============================
+    # Link modules that share proteins
+    # ===============================
     # source modules whose annotations never occur in the selected genomes are left out
     names = sorted(size)
     index = {name: i for i, name in enumerate(names)}
@@ -166,6 +198,9 @@ def merge_modules(labels: dict, triples: Counter, min_overlap: float) -> tuple:
                            shape=(len(names), len(names)))
     _, component = connected_components(adjacency, directed=False)
 
+    # ===============================
+    # Number the merged modules by size
+    # ===============================
     # member proteins per component (a protein counts once per merged module it belongs to)
     component_of = dict(zip(names, component))
     proteins = Counter()
@@ -180,6 +215,9 @@ def merge_modules(labels: dict, triples: Counter, min_overlap: float) -> tuple:
     merged_of_component = {c: rank for rank, c in enumerate(order, start=1)}
     merged = {name: merged_of_component[component_of[name]] for name in names}
 
+    # ===============================
+    # Build the merged module table
+    # ===============================
     annotations = defaultdict(list)
     for source, mapping in labels.items():
         for annotation, label in sorted(mapping.items()):
@@ -199,12 +237,17 @@ def merge_modules(labels: dict, triples: Counter, min_overlap: float) -> tuple:
 
 
 # ======================================
-# Step 2: module instances
+# Step 2: find module instances on a contig
 # ======================================
 _WORKER = {}
 
 
 def _init_worker(labels: dict, merged: dict, max_gap: int, max_flank: int, cugo_border: bool, min_members: int):
+    """Give a worker process the module memberships and settings it needs for step 2.
+
+    Runs once when the process starts and stores everything in _WORKER, so it is not sent again with every
+    batch of genomes. Annotations are linked directly to their merged module here.
+    """
     # annotation -> merged modules, per source
     _WORKER['modules'] = {source: {a: merged[label] for a, label in mapping.items() if label in merged}
                           for source, mapping in labels.items()}
@@ -215,6 +258,11 @@ def _init_worker(labels: dict, merged: dict, max_gap: int, max_flank: int, cugo_
 
 
 def _gene_modules(cog: str, kegg: str, pfam: str) -> tuple:
+    """Return the merged modules a gene belongs to, as a sorted tuple.
+
+    Looks up each of the gene's COG, KEGG and Pfam annotations in the memberships set by _init_worker. A
+    gene is in several modules when its annotations point to different ones.
+    """
     found = set()
     for source, value in zip(SOURCES, (cog, kegg, pfam)):
         modules = _WORKER['modules'].get(source, {})
@@ -223,7 +271,11 @@ def _gene_modules(cog: str, kegg: str, pfam: str) -> tuple:
 
 
 def _member_key(gene: tuple, module: int) -> str:
-    """Identity of a member gene within its module: its annotations that belong to the module."""
+    """Return the identity of a member gene within its module, used to tell different members apart.
+
+    Joins the gene's annotations that belong to the module, e.g. 'COG0024/K01265', and leaves out those of
+    other modules.
+    """
     parts = []
     for source, value in zip(SOURCES, gene[5:8]):
         modules = _WORKER['modules'].get(source, {})
@@ -232,8 +284,15 @@ def _member_key(gene: tuple, module: int) -> str:
 
 
 def _contig_instances(genome_id: str, contig: str, genes: list) -> list:
-    """Find module instances on one contig. genes: (gene, seqID, aa_length, strand, cugo, COG, KEGG, Pfam, modules)
-    in gene order. Returns (module, start index, end index) per instance."""
+    """Find the module instances on one contig.
+
+    Lists the positions of the member genes of each module and walks along them, starting a new instance
+    where more than max_gap other genes lie in between or, with cugo_border, where the CUGO unit changes.
+    Instances with fewer than min_members different members are dropped.
+
+    genes: (gene, seqID, aa_length, strand, cugo, COG, KEGG, Pfam, modules) in gene order.
+    Returns (module, positions of its member genes in genes) per instance.
+    """
     max_gap, cugo_border, min_members = _WORKER['max_gap'], _WORKER['cugo_border'], _WORKER['min_members']
     positions = defaultdict(list)
     for i, gene in enumerate(genes):
@@ -255,12 +314,27 @@ def _contig_instances(genome_id: str, contig: str, genes: list) -> list:
 
 
 def _edge_reach(max_gap: int, max_flank: int) -> int:
-    """An instance is at a contig end if fewer than this many genes separate them: more of it, or of its
-    flanking genes, could lie beyond that end."""
+    """Return how close to a contig end an instance must be to count as cut off by it.
+
+    An instance is at a contig end if fewer than this many genes separate them: more of it, or of its
+    flanking genes, could lie beyond that end. That is the larger of max_gap and max_flank, and at least 1.
+    """
     return max(1, max_gap, max_flank)
 
 
 def _instance_rows(genome_id: str, contig: str, genes: list, module: int, run: list) -> tuple:
+    """Describe one module instance and its genes, for the instance and instance gene tables.
+
+    Adds up to max_flank flanking genes on each side (with cugo_border only from the same CUGO unit),
+    orients the instance on the majority strand of its members, and marks each gene as member, insert or
+    flank. The instance is summarised by its gene counts, strand pattern, length profile and the number of
+    genes between it and the contig ends.
+
+    run: positions in genes of the member genes. Returns (instance as dict, list of gene rows).
+    """
+    # ===============================
+    # Flanking genes and distance to the contig ends
+    # ===============================
     max_gap, max_flank, cugo_border = _WORKER['max_gap'], _WORKER['max_flank'], _WORKER['cugo_border']
     first, last = run[0], run[-1]
     lo, hi = max(0, first - max_flank), min(len(genes) - 1, last + max_flank)
@@ -274,6 +348,10 @@ def _instance_rows(genome_id: str, contig: str, genes: list, module: int, run: l
         before = before if genes[0][4] == genes[first][4] else None
         after = after if genes[-1][4] == genes[last][4] else None
     reach = _edge_reach(max_gap, max_flank)
+
+    # ===============================
+    # Orient the instance
+    # ===============================
     member_set = set(run)
     plus = sum(1 for i in run if genes[i][3] == '+')
     orientation = '+' if plus >= len(run) - plus else '-'
@@ -287,8 +365,12 @@ def _instance_rows(genome_id: str, contig: str, genes: list, module: int, run: l
     inserts = [i for i in span if i not in member_set]
 
     def relative(strand):
+        """Return the strand of a gene relative to the instance: '>' if they are the same, '<' if not."""
         return '>' if strand == orientation else '<'
 
+    # ===============================
+    # Describe the instance and its genes
+    # ===============================
     instance = {
         'module': module, 'genome': genome_id, 'contig': contig, 'orientation': orientation,
         'start_gene': genes[first][0], 'end_gene': genes[last][0],
@@ -313,15 +395,27 @@ def _instance_rows(genome_id: str, contig: str, genes: list, module: int, run: l
     return instance, gene_rows
 
 
+# ======================================
+# Step 2: process batches of genomes
+# ======================================
 def _tsv_lines(rows: list) -> str:
-    """Rows as TSV text: workers return text rather than lists of objects, which is several
-    times smaller to hold and to send back."""
+    """Turn table rows into TSV text, with an empty field for None.
+
+    Workers return text rather than lists of objects, which is several times smaller to hold and to send
+    back to the main process.
+    """
     return ''.join('\t'.join('' if v is None else str(v) for v in row) + '\n' for row in rows)
 
 
 def _find_batch_instances(db_path: str, genome_ids: list) -> tuple:
-    """Find module instances in a batch of genomes (worker).
-    Returns (instances, instance gene rows as TSV text, number of gene rows)."""
+    """Find the module instances in a batch of genomes (worker).
+
+    For each genome, reads the genes, sorts them by contig and gene number, finds the instances on every
+    contig (_contig_instances) and describes them (_instance_rows). The instances of each module are then
+    numbered within the genome, and the distance to the closest other instance on the same contig is added.
+
+    Returns (instances, instance gene rows as TSV text, number of gene rows).
+    """
     query = f"""
         SELECT seqID, parent_ID, aa_length, strand, cugo_number, {ANNOTATION_SELECT}
         FROM protein_data WHERE seqID >= ? AND seqID < ?
@@ -330,18 +424,29 @@ def _find_batch_instances(db_path: str, genome_ids: list) -> tuple:
     conn = _connect_readonly(db_path)
     try:
         for genome_id in genome_ids:
+            # ===============================
+            # Read the genes per contig
+            # ===============================
             contigs = defaultdict(list)
             for seq_id, contig, aa_length, strand, cugo, cog, kegg, pfam in conn.execute(
                     query, (f'{genome_id}___', f'{genome_id}__`')):
                 gene = int(seq_id.rsplit('___', 1)[1])
                 contigs[contig].append((gene, seq_id, aa_length, strand, cugo, cog, kegg, pfam,
                                         _gene_modules(cog, kegg, pfam)))
+
+            # ===============================
+            # Find the instances on each contig
+            # ===============================
             genome_instances = []
             for contig in sorted(contigs):
                 genes = sorted(contigs[contig])
                 for module, run in _contig_instances(genome_id, contig, genes):
                     genome_instances.append((module, contig, run[0], run[-1],
                                              _instance_rows(genome_id, contig, genes, module, run)))
+
+            # ===============================
+            # Number instances and find the nearest one
+            # ===============================
             # number the instances of each module within the genome
             genome_instances.sort(key=lambda x: (x[0], x[1], x[2]))
             copies = Counter(x[0] for x in genome_instances)
@@ -363,14 +468,22 @@ def _find_batch_instances(db_path: str, genome_ids: list) -> tuple:
 
 
 def _batches(genome_ids: list) -> list:
+    """Split the genomes into batches of GENOMES_PER_TASK, each of which is one task for a worker."""
     return [genome_ids[i:i + GENOMES_PER_TASK] for i in range(0, len(genome_ids), GENOMES_PER_TASK)]
 
 
+# ======================================
+# Step 2: instance statistics per module
+# ======================================
 class _InstanceStatistics:
-    """Per-module instance statistics, accumulated batch by batch so the instance table is never held
-    in memory. Every genome is in exactly one batch, so per-genome counts are complete per batch."""
+    """Collects statistics on the instances of each module for the merged module table.
+
+    Adds up counts batch by batch, so the instance table is never held in memory. Every genome is in
+    exactly one batch, so per-genome counts are complete per batch.
+    """
 
     def __init__(self):
+        """Start with empty counts; n_genes counts per module how often each instance size occurs."""
         self.instance_members = Counter()
         self.instances = Counter()
         self.genomes = Counter()
@@ -381,6 +494,10 @@ class _InstanceStatistics:
         self.all_genomes = set()
 
     def update(self, batch: pd.DataFrame):
+        """Add the instances of one batch of genomes.
+
+        Groups the instances by module, and by module and genome, and adds the resulting counts to the totals.
+        """
         if batch.empty:
             return
         grouped = batch.groupby('module')
@@ -398,10 +515,15 @@ class _InstanceStatistics:
 
     @staticmethod
     def _median(counts: Counter) -> float:
+        """Return the median of values that are stored as {value: number of times it occurs}."""
         values = sorted(counts)
         return float(np.median(np.repeat(values, [counts[v] for v in values])))
 
     def table(self, table: pd.DataFrame) -> pd.DataFrame:
+        """Return the merged module table with the instance statistics added as columns.
+
+        Joins the statistics to the table on module number; modules without instances get counts of 0.
+        """
         modules = sorted(self.instances)
         stats = pd.DataFrame({
             'instance_members': [self.instance_members[m] for m in modules],
@@ -418,7 +540,14 @@ class _InstanceStatistics:
         return table[MERGED_MODULE_COLUMNS]
 
 
+# ======================================
+# Steps 1-2: options and workflow
+# ======================================
 def _dataset_name(db_path: str, genome_id_list: str = None, taxonomy_list: str = None) -> str:
+    """Return the name with which all output files of a run start.
+
+    Combines the names of the database and of the genome and taxonomy lists, if used, with 'cugo_units'.
+    """
     name_parts = [Path(db_path).name.split('.')[0]]
     for filter_path in (genome_id_list, taxonomy_list):
         if filter_path:
@@ -428,7 +557,10 @@ def _dataset_name(db_path: str, genome_id_list: str = None, taxonomy_list: str =
 
 
 def _flank_size(max_gap: int, max_flank: int) -> int:
-    """Check --max_gap and --max_flank, and return the number of flanking genes (default: max_gap)."""
+    """Check --max_gap and --max_flank and return the number of flanking genes to use.
+
+    Both must be 0 or larger; if --max_flank is not given it is equal to --max_gap.
+    """
     if max_gap < 0:
         raise ValueError('--max_gap must be 0 or larger')
     if max_flank is None:
@@ -455,10 +587,18 @@ def module_instances(db_path: str,
                      force: bool = False) -> tuple:
     """Steps 1-2: merge network modules across annotation sources and locate their instances.
 
+    Step 1 counts the annotation combinations of all proteins in parallel and merges the source modules
+    that label the same proteins (merge_modules). Step 2 goes through the genomes in parallel batches to
+    find the instances of the merged modules (_find_batch_instances) and writes them batch by batch, so
+    memory does not grow with the number of genomes.
+
     Writes <dataset>_merged_modules.tsv (one row per merged module), <dataset>_module_instances.tsv
     (one row per instance) and <dataset>_instance_genes.tsv (one row per gene of each instance,
-    with role member / insert / flank).
+    with role member / insert / flank), and returns the paths of these tables.
     """
+    # ===============================
+    # Check options and read modules
+    # ===============================
     if not Path(db_path).is_file():
         raise FileNotFoundError(f"Database not found: {db_path}")
     if not 0.0 < merge_min_overlap <= 1.0:
@@ -469,6 +609,9 @@ def module_instances(db_path: str,
     nodes_paths = {source: path for source, path in zip(SOURCES, (cog_nodes, kegg_nodes, pfam_nodes)) if path}
     labels = load_source_modules(nodes_paths)
 
+    # ===============================
+    # Output file paths and genome selection
+    # ===============================
     dataset = _dataset_name(db_path, genome_id_list, taxonomy_list)
     modules_path = ensure_path(output_dir, f'{dataset}_merged_modules.tsv', force=force)
     instances_path = ensure_path(output_dir, f'{dataset}_module_instances.tsv', force=force)
@@ -479,6 +622,9 @@ def module_instances(db_path: str,
     batches = _batches(genome_ids)
     context = multiprocessing.get_context('spawn')
 
+    # ===============================
+    # Step 1: merge modules
+    # ===============================
     logger.info(f"Step 1: merging modules from {', '.join(labels)} over {len(genome_ids)} genomes")
     triples = Counter()
     with ProcessPoolExecutor(max_workers=threads, mp_context=context) as executor:
@@ -495,6 +641,9 @@ def module_instances(db_path: str,
                 f"{n_conflict} proteins belong to more than one merged module")
     del triples
 
+    # ===============================
+    # Step 2: find module instances
+    # ===============================
     logger.info(f"Step 2: finding module instances (max_gap {max_gap}, max_flank {max_flank}, "
                 f"{'ending at CUGO unit borders, ' if cugo_border else ''}"
                 f"at least {min_instance_members} distinct members)")
@@ -523,6 +672,9 @@ def module_instances(db_path: str,
                 n_genes += n_rows
                 bar.update(len(batch))
 
+    # ===============================
+    # Write the merged module table
+    # ===============================
     table = statistics.table(table)
     table.to_csv(modules_path, sep='\t', index=False, float_format='%.4f')
 
@@ -536,7 +688,7 @@ def module_instances(db_path: str,
 
 
 # ======================================
-# Step 3: partition modules into units
+# Step 3: settings and table columns
 # ======================================
 LENGTH_BANDWIDTH = 0.04        # log10 units (~10% length difference)
 LENGTH_VALLEY_RATIO = 0.5      # split where density < this fraction of the smaller neighbouring peak
@@ -572,8 +724,19 @@ UNIT_GENE_COLUMNS = ['unit_instance', 'unit', 'seqID', 'gene', 'unit_position', 
 UNIT_TABLES = ['units', 'unit_positions', 'unit_instances', 'unit_genes', 'unit_overlaps', 'module_overlaps']
 
 
+# ======================================
+# Step 3: tokens and token groups
+# ======================================
 def length_classes(lengths: np.ndarray) -> np.ndarray:
-    """Cut points (in aa) that split a length distribution at clear density valleys; empty if unimodal."""
+    """Find the lengths at which a protein length distribution should be split into classes.
+
+    Proteins with the same annotation can be different genes when their lengths form separate groups. The
+    density of the log lengths is estimated with a Gaussian kernel, and a cut is placed in the valley
+    between two neighbouring peaks if the density there drops below LENGTH_VALLEY_RATIO of the lower peak
+    and enough proteins lie on both sides (LENGTH_MIN_CLASS, LENGTH_MIN_CLASS_COUNT).
+
+    Returns the cut points in aa; empty if there is a single length class.
+    """
     lengths = np.asarray(lengths, dtype=float)
     if len(lengths) < 2 * LENGTH_MIN_CLASS_COUNT:
         return np.array([])
@@ -603,7 +766,11 @@ def length_classes(lengths: np.ndarray) -> np.ndarray:
 
 
 def _tokens(members: pd.DataFrame) -> pd.Series:
-    """Token per member gene: its module annotations, split into length classes where needed."""
+    """Give every member gene a token: the name under which it is compared between instances.
+
+    The token is the member key of the gene. Where the lengths of a member key fall into several classes
+    (length_classes), the median length of the class is added, e.g. 'K00330[127aa]'.
+    """
     tokens = members['member_key'].copy()
     for key, group in members.groupby('member_key'):
         cuts = length_classes(group['aa_length'].to_numpy())
@@ -615,8 +782,15 @@ def _tokens(members: pd.DataFrame) -> pd.Series:
 
 
 def _unit_partition(members: pd.DataFrame, unit_min_weight: float) -> dict:
-    """Group tokens into units: connected components of tokens that co-occur in module instances
-    in a consistent order and relative orientation. Returns {token: unit index}."""
+    """Group the tokens of a module that belong to the same unit.
+
+    For every pair of tokens, counts the module instances that contain both, separately for each relative
+    order and orientation. Two tokens are linked when their most common arrangement occurs in at least
+    unit_min_weight of the instances of the more frequent token. The groups are the connected components of
+    these links; tokens in fewer than MIN_TOKEN_INSTANCES instances and tokens without a link are left out.
+
+    Returns {token: group number}.
+    """
     first = members.sort_values('position').drop_duplicates(['instance', 'token'])
     n_instances = first['token'].value_counts()
     frequent = set(n_instances[n_instances >= MIN_TOKEN_INSTANCES].index)
@@ -647,8 +821,19 @@ def _unit_partition(members: pd.DataFrame, unit_min_weight: float) -> dict:
     return {name: c for name, c in zip(names, component) if sizes[c] >= 2}
 
 
+# ======================================
+# Step 3: align windows of genes
+# ======================================
 def _match_scores(a: dict, b: dict) -> np.ndarray:
-    """Gene x gene match scores from annotations and length (see _strand_scores for the strand)."""
+    """Score how well each gene of window a matches each gene of window b.
+
+    The score is the sum of an annotation part (a bonus if any source has a shared annotation, a penalty if
+    annotations only conflict, 0 if they cannot be compared) and a length part, which decreases with the
+    log2 length ratio. Unannotated genes can therefore match on length. The strand is scored separately by
+    _strand_scores.
+
+    a, b: windows as returned by _window_arrays. Returns a genes in a x genes in b matrix.
+    """
     shared = np.zeros((len(a['length']), len(b['length'])), dtype=bool)
     conflict = np.zeros_like(shared)
     for source in SOURCES:
@@ -671,11 +856,21 @@ def _match_scores(a: dict, b: dict) -> np.ndarray:
 
 
 def _strand_scores(a_strand: np.ndarray, b_strand: np.ndarray) -> np.ndarray:
+    """Score the strands of each gene pair of two windows: 0 if equal, SCORE_STRAND_MISMATCH if not.
+
+    This is kept apart from _match_scores because only the strands change when a window is reversed.
+    """
     return np.where(a_strand[:, None] == b_strand[None, :], 0.0, SCORE_STRAND_MISMATCH)
 
 
 def _local_alignment(score: np.ndarray) -> tuple:
-    """Smith-Waterman alignment with a linear gap penalty. Returns (score, [(i, j), ...])."""
+    """Find the best local alignment of two gene windows (Smith-Waterman, linear gap penalty).
+
+    Fills a table with the best score of an alignment ending at each gene pair, where skipping a gene costs
+    GAP_PENALTY and a score never drops below 0, and then traces back from the highest score.
+
+    Returns (score, [(i, j), ...]) with the matched genes in order.
+    """
     n, m = score.shape
     rows = score.tolist()
     H = [[0.0] * (m + 1) for _ in range(n + 1)]
@@ -717,6 +912,11 @@ _ANNOTATION_CODES = {'NA': NO_ANNOTATION}
 
 
 def _window_arrays(window: pd.DataFrame) -> dict:
+    """Convert a window of genes into the arrays that the alignment works on.
+
+    Annotations are replaced by integer codes (_ANNOTATION_CODES), which are much faster to compare than
+    text; genes with several annotations of one source are marked, as these need a comparison by text.
+    """
     arrays = {}
     for source in SOURCES:
         ids = window[f'{source}_ID'].to_numpy(dtype=object)
@@ -730,7 +930,7 @@ def _window_arrays(window: pd.DataFrame) -> dict:
 
 
 def _reverse(window: pd.DataFrame) -> pd.DataFrame:
-    """The window read from the other strand."""
+    """Return a window as read from the other strand: genes in reverse order, strands swapped."""
     window = window.iloc[::-1].copy()
     window['relative_strand'] = window['relative_strand'].map({'>': '<', '<': '>'})
     return window
@@ -739,7 +939,11 @@ def _reverse(window: pd.DataFrame) -> pd.DataFrame:
 def _align_window(window: pd.DataFrame, ref_arrays: dict) -> tuple:
     """Align a window to the reference in the direction that scores best (the given one if equal).
 
-    Returns (window as aligned, reversed, {window row: reference position}, pair scores)."""
+    Aligns the window as it is and reversed. The annotation and length scores are the same in both
+    directions, so they are calculated once and only read in reverse order.
+
+    Returns (window as aligned, reversed, {window row: reference position}, {window row: score}).
+    """
     arrays = _window_arrays(window)
     match = _match_scores(arrays, ref_arrays)
     score = match + _strand_scores(arrays['strand'], ref_arrays['strand'])
@@ -753,9 +957,18 @@ def _align_window(window: pd.DataFrame, ref_arrays: dict) -> tuple:
     return window, is_reversed, dict(pairs), {i: score[i, j] for i, j in pairs}
 
 
+# ======================================
+# Step 3: find the positions of a unit
+# ======================================
 def _further_copies(window: pd.DataFrame, flipped: bool, pairs: dict, ref_arrays: dict, tokens: set) -> list:
-    """Align the genes on either side of an alignment again, until fewer than MIN_UNIT_MEMBERS distinct
-    unit tokens are left or matched. Returns [(window, flipped, pairs, pair scores)]."""
+    """Find further copies of a unit in a window, on either side of an alignment.
+
+    A local alignment finds one copy only. The genes before and after it are therefore aligned to the
+    reference again, and so are the genes left over by those alignments, until fewer than MIN_UNIT_MEMBERS
+    distinct unit tokens are left or matched.
+
+    Returns [(window, flipped, pairs, pair scores)].
+    """
     if not pairs:
         return []
     copies = []
@@ -772,14 +985,18 @@ def _further_copies(window: pd.DataFrame, flipped: bool, pairs: dict, ref_arrays
 
 
 def _unit_windows(genes: pd.DataFrame, unit_tokens: set, max_gap: int, max_flank: int, contig_ends: dict) -> list:
-    """Cut each module instance holding >= MIN_UNIT_MEMBERS distinct unit tokens down to the unit's genes
-    plus up to max_flank flanking genes, oriented on the majority strand of the unit's genes.
+    """Cut out the part of each module instance that is aligned to find a unit.
 
-    Returns [(module instance, window DataFrame, truncated, flipped)]: truncated when a
-    contig end is so close that the unit could continue beyond it (see _edge_reach), flipped when it
-    is reversed relative to the module instance.
+    Takes the module instances with at least MIN_UNIT_MEMBERS distinct tokens of the unit, cuts them down
+    to the unit's genes plus up to max_flank flanking genes, and orients them on the majority strand of the
+    unit's genes.
+
     contig_ends: module instance -> genes between it and the contig end on either side (NaN: the
-    instance ends at the border of its CUGO unit instead)."""
+    instance ends at the border of its CUGO unit instead).
+    Returns [(module instance, window DataFrame, truncated, flipped)]: truncated when a contig end is so
+    close that the unit could continue beyond it (see _edge_reach), flipped when the window is reversed
+    relative to the module instance.
+    """
     reach = _edge_reach(max_gap, max_flank)
     windows = []
     for instance, group in genes.groupby('instance', sort=False):
@@ -803,6 +1020,10 @@ def _unit_windows(genes: pd.DataFrame, unit_tokens: set, max_gap: int, max_flank
 
 
 def _dominant(values: pd.Series) -> tuple:
+    """Return the most common annotation and the fraction of all genes that have it.
+
+    Missing annotations ('NA') are not counted as an annotation but do count as genes.
+    """
     annotated = values[values != 'NA']
     if annotated.empty:
         return 'NA', 0.0
@@ -812,13 +1033,22 @@ def _dominant(values: pd.Series) -> tuple:
 
 def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, max_flank: int, min_occupancy: float,
                 contig_ends: dict):
-    """Align all windows of a token group to a reference window.
+    """Align all windows of a token group to a reference window, to find the positions of the unit.
+
+    The reference is a window with the most common order of the unit's tokens and, among those, the median
+    number of genes; windows cut off by a contig end are only used if there are no others. All windows are
+    aligned to it, and the occupancy of a reference position is the fraction of complete windows with a gene
+    there. Positions with an occupancy of at least min_occupancy form the core.
 
     Returns (reference, reference self scores, core positions, occupancy, aligned windows, further
-    copies, whether all windows are truncated) or None.
+    copies, whether all windows are truncated), or None if there are no windows.
     aligned: [(module instance, window, contig_edge, flipped, {window row: reference position}, pair scores)];
     further copies have the same form and hold additional matches in the same windows. They do not
-    count for the occupancy: every window has one vote on which positions belong to the unit."""
+    count for the occupancy: every window has one vote on which positions belong to the unit.
+    """
+    # ===============================
+    # Cut out the windows and choose the reference
+    # ===============================
     windows = _unit_windows(genes, tokens, max_gap, max_flank, contig_ends)
     if not windows:
         return None
@@ -826,6 +1056,7 @@ def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, max_flank: int, 
 
     # reference: the most common order of the unit's tokens among complete windows, median window length
     def signature(window):
+        """Return the order of the unit's tokens in a window, to compare the arrangement of windows."""
         return tuple(t for t in window['token'] if t in tokens)
     common = Counter(signature(w[1]) for w in complete).most_common(1)[0][0]
     candidates = sorted((w for w in complete if signature(w[1]) == common), key=lambda w: (len(w[1]), w[0]))
@@ -833,6 +1064,9 @@ def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, max_flank: int, 
     ref_arrays = _window_arrays(reference)
     self_scores = np.diag(_match_scores(ref_arrays, ref_arrays))
 
+    # ===============================
+    # Align all windows to the reference
+    # ===============================
     aligned, copies = [], []
     occupancy = np.zeros(len(reference))
     for instance, window, edge, flipped in windows:
@@ -845,6 +1079,10 @@ def _align_unit(genes: pd.DataFrame, tokens: set, max_gap: int, max_flank: int, 
         if not edge or complete is windows:
             for j in pairs.values():
                 occupancy[j] += 1
+
+    # ===============================
+    # Core positions
+    # ===============================
     occupancy /= len(complete)
     core = np.flatnonzero(occupancy >= min_occupancy)
     return reference, self_scores, core, occupancy, aligned, copies, complete is windows
@@ -854,7 +1092,11 @@ def _segments(core: np.ndarray, aligned: list, all_edge: bool, unit_min_weight: 
     """Split the core positions where neighbouring positions are rarely found together.
 
     The link between consecutive core positions is the number of complete windows holding both,
-    divided by the number holding the more frequent one (as weight_low in the network)."""
+    divided by the number holding the more frequent one (as weight_low in the network). The core is cut
+    where this is below unit_min_weight; segments of a single position are dropped.
+
+    Returns a list with the reference positions of each segment.
+    """
     present = np.array([[j in set(pairs.values()) for j in core]
                         for _, _, edge, _, pairs, _ in aligned if all_edge or not edge], dtype=bool)
     if present.size == 0:
@@ -872,12 +1114,19 @@ def _segments(core: np.ndarray, aligned: list, all_edge: bool, unit_min_weight: 
     return [np.array(s) for s in segments if len(s) >= 2]
 
 
+# ======================================
+# Step 3: loci and description of positions
+# ======================================
 def _assign_loci(frame: pd.DataFrame) -> list:
-    """Number the loci of a unit within each genome; frame is sorted by genome, contig, start_gene.
+    """Number the loci of a unit within each genome, so that split units are not counted as copies.
 
-    Instances are pieces of one locus when they share no unit positions and either lie on the same
-    contig at most LOCUS_MAX_SPLIT genes apart (split by an insertion) or both end at a contig end
-    on different contigs (split by the assembly). Otherwise they are separate loci (copies)."""
+    Goes through the instances of a genome from most to least complete and adds each to the first locus it
+    can be a piece of. Instances are pieces of one locus when they share no unit positions and either lie on
+    the same contig at most LOCUS_MAX_SPLIT genes apart (split by an insertion) or both end at a contig end
+    on different contigs (split by the assembly). Otherwise they are separate loci (copies).
+
+    frame: unit instances sorted by genome, contig, start_gene. Returns the locus number of each row.
+    """
     loci = [0] * len(frame)
     for _, group in frame.groupby('genome', sort=False):
         # most complete instances first, so fragments join the best locus
@@ -906,7 +1155,10 @@ def _assign_loci(frame: pd.DataFrame) -> list:
 
 
 def _cugo_segments(strands: list) -> str:
-    """Unit positions grouped into CUGO units (runs of one strand), e.g. '1-12,13,14-22'."""
+    """Describe how the positions of a unit are divided over CUGO units, e.g. '1-12,13,14-22'.
+
+    A CUGO unit is a run of genes on one strand, so a new one starts wherever the strand changes.
+    """
     runs, start = [], 1
     for k in range(2, len(strands) + 2):
         if k > len(strands) or strands[k - 1] != strands[k - 2]:
@@ -916,6 +1168,15 @@ def _cugo_segments(strands: list) -> str:
 
 
 def _describe_positions(unit_id: str, segment: np.ndarray, occupancy: np.ndarray, matched: dict) -> list:
+    """Describe each position of a unit from the genes matched to it, for the unit position table.
+
+    Takes the most common annotation per source, the most common strand and the quartiles of the length.
+    The label is the first of the KEGG, COG and Pfam annotations that at least half of the genes have;
+    without one, the position is called 'unannotated' if at least half of its genes have no annotation and
+    'variable' otherwise.
+
+    matched: position -> matched genes. Returns one dict per position.
+    """
     records = []
     for k, j in enumerate(segment, start=1):
         rows = pd.DataFrame(matched[k])
@@ -935,6 +1196,9 @@ def _describe_positions(unit_id: str, segment: np.ndarray, occupancy: np.ndarray
     return records
 
 
+# ======================================
+# Step 3: partition one module into units
+# ======================================
 def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame, max_gap: int,
                       max_flank: int, unit_min_weight: float, min_occupancy: float) -> tuple:
     """Partition one merged module into units and place their instances (worker).
@@ -948,7 +1212,13 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
        two or more positions is a unit, and each window matching two or more of its positions a
        unit instance; further copies in a window must match two or more of its member annotations.
 
-    Returns (unit rows, position rows, unit instance rows, unit gene rows)."""
+    Units are numbered by decreasing number of instances.
+
+    Returns (unit rows, position rows, unit instance rows, unit gene rows).
+    """
+    # ===============================
+    # Tokens and token groups
+    # ===============================
     genes = genes.sort_values(['instance', 'position']).reset_index(drop=True)
     members = genes[genes['role'] == 'member']
     genes['token'] = ''
@@ -961,6 +1231,9 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
     contig_ends = dict(zip(instances['instance'], zip(pd.to_numeric(instances['genes_before'], errors='coerce'),
                                                       pd.to_numeric(instances['genes_after'], errors='coerce'))))
 
+    # ===============================
+    # Align windows and define units
+    # ===============================
     candidates = []
     for tokens in groups.values():
         result = _align_unit(genes, tokens, max_gap, max_flank, min_occupancy, contig_ends)
@@ -983,6 +1256,9 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
             if placed:
                 candidates.append((reference, self_scores, segment, occupancy, placed))
 
+    # ===============================
+    # Describe units, instances and genes
+    # ===============================
     # number units by decreasing number of instances
     candidates.sort(key=lambda c: (-len(c[4]), str(c[0]['gene'].iloc[c[2][0]])))
     unit_rows, position_rows, instance_rows, gene_rows = [], [], [], []
@@ -1049,6 +1325,9 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
     return unit_rows, position_rows, instance_rows, gene_rows
 
 
+# ======================================
+# Step 3: read the input per module
+# ======================================
 GENE_DTYPES = {'instance': str, 'seqID': str, 'COG_ID': str, 'KEGG_ID': str, 'Pfam_ID': str,
                'member_key': str, 'other_modules': str, 'role': str, 'relative_strand': str}
 UNIT_INSTANCE_INPUT_COLUMNS = ['instance', 'module', 'genome', 'contig', 'orientation', 'genes_before',
@@ -1058,8 +1337,11 @@ SPLIT_CHUNK_ROWS = 100_000     # rows read at a time when splitting the input ta
 
 
 def _split_by_module(path: str, columns: list, dtype: dict, directory: Path, prefix: str) -> Counter:
-    """Split a table into one file per module, reading SPLIT_CHUNK_ROWS rows at a time, so the
-    table is never held in memory as a whole. Returns the number of rows per module."""
+    """Split a table into one file per module, so that a worker can read the module it needs.
+
+    Reads SPLIT_CHUNK_ROWS rows at a time and appends them to the files of their modules, so the
+    table is never held in memory as a whole. Returns the number of rows per module.
+    """
     rows = Counter()
     for chunk in pd.read_csv(path, sep='\t', usecols=columns, dtype=dtype, keep_default_na=False,
                              chunksize=SPLIT_CHUNK_ROWS):
@@ -1072,8 +1354,11 @@ def _split_by_module(path: str, columns: list, dtype: dict, directory: Path, pre
 
 def _partition_module_files(module: int, genes_path: Path, instances_path: Path, max_gap: int,
                             max_flank: int, unit_min_weight: float, min_occupancy: float) -> tuple:
-    """Read one module's genes and instances and partition it (worker). Returns _partition_module()'s
-    tables, with the unit gene rows as TSV text plus their number."""
+    """Read one module's genes and instances and partition it into units (worker).
+
+    Reading the files here keeps the data of all modules out of the main process. Returns the tables of
+    _partition_module(), with the unit gene rows as TSV text plus their number.
+    """
     genes = pd.read_csv(genes_path, sep='\t', keep_default_na=False, dtype=GENE_DTYPES)
     instances = pd.read_csv(instances_path, sep='\t', keep_default_na=False, dtype=INSTANCE_DTYPES)
     unit_rows, position_rows, instance_rows, gene_rows = _partition_module(
@@ -1081,27 +1366,45 @@ def _partition_module_files(module: int, genes_path: Path, instances_path: Path,
     return unit_rows, position_rows, instance_rows, _tsv_lines(gene_rows), len(gene_rows)
 
 
+# ======================================
+# Step 3: overlaps and primary instances
+# ======================================
 def _unit_key(unit: str) -> tuple:
-    """Sort key of a unit name: 'M12_U3' -> (12, 3)."""
+    """Return the module and unit number of a unit name: 'M12_U3' -> (12, 3).
+
+    Used to sort units by number, as sorting the names as text would put M10 before M2.
+    """
     module, rank = unit.split('_')
     return int(module[1:]), int(rank[1:])
 
 
 def _unit_module(unit: str) -> int:
+    """Return the module number of a unit name: 'M12_U3' -> 12."""
     return _unit_key(unit)[0]
 
 
 class _Overlaps:
-    """Counts genes per group (unit or merged module) and genes shared by each pair of groups."""
+    """Counts the genes of each group (unit or merged module) and the genes each pair of groups shares.
+
+    Genes can be added in parts, so the overlaps of a table that is too large for memory can be counted.
+    """
 
     def __init__(self, name: str, sort_key):
+        """Start with empty counts.
+
+        name: 'unit' or 'module', used for the column names; sort_key: function that puts groups in order.
+        """
         self.name = name
         self.sort_key = sort_key
         self.size = Counter()
         self.shared = Counter()
 
     def update(self, groups: pd.Series, genes: pd.Series):
-        """Add group/gene combinations; all rows of a gene must be in the same call."""
+        """Add group/gene combinations; all rows of a gene must be in the same call.
+
+        Counts each gene once per group. For the genes that are in more than one group, it counts how many have
+        the same set of groups and adds that number to every pair in the set.
+        """
         frame = pd.DataFrame({'group': groups, 'gene': genes}).drop_duplicates()
         self.size.update(frame['group'].value_counts().to_dict())
         for groups_of_gene, n in frame[frame.duplicated('gene', keep=False)].groupby('gene')['group'].agg(
@@ -1110,7 +1413,11 @@ class _Overlaps:
                 self.shared[pair] += n
 
     def table(self) -> pd.DataFrame:
-        """One row per pair that shares genes, largest overlap (relative to the smaller group) first."""
+        """Return a table with one row per pair of groups that share genes.
+
+        Expresses the shared genes as a fraction of each group and flags pairs that share at least LARGE_OVERLAP
+        of the smaller one. The largest overlap (relative to the smaller group) comes first.
+        """
         name = self.name
         rows = [(a, b, self.size[a], self.size[b], n, n / self.size[a], n / self.size[b])
                 for (a, b), n in self.shared.items()]
@@ -1122,13 +1429,15 @@ class _Overlaps:
 
 
 def _secondary_instances(genes: pd.DataFrame, n_positions: dict) -> set:
-    """Unit instances that are not primary: another, better instance covers the same locus.
+    """Find the unit instances that are not primary: a better instance covers the same locus.
 
     Instances are ranked by matched positions x completeness, so neither a long unit that is mostly
     missing nor a short complete one wins by default. Going from best to worst, an instance is
     secondary when at least LARGE_OVERLAP of its genes are in primary instances ranked above it.
+
     genes: unit_instance, unit and seqID of the genes at unit positions, all rows of a genome;
-    n_positions: unit -> number of positions."""
+    n_positions: unit -> number of positions. Returns the names of the secondary instances.
+    """
     matched = genes['unit_instance'].value_counts()
     # only genes in several instances matter
     shared = genes[genes.duplicated('seqID', keep=False)]
@@ -1136,6 +1445,7 @@ def _secondary_instances(genes: pd.DataFrame, n_positions: dict) -> set:
     genes_of = shared.groupby('unit_instance')['seqID'].agg(list).to_dict()
 
     def rank(instance):
+        """Return the sort key of an instance: best first, ties broken by matched positions, then name."""
         n, unit = int(matched[instance]), unit_of[instance]
         return -n * n / n_positions[unit], -n, _unit_key(unit), instance
 
@@ -1152,8 +1462,12 @@ def _find_overlaps(unit_genes_path: str, n_genes: int, n_positions: dict, direct
     """Compare the genes at unit positions (not inserts) between units, merged modules and unit instances.
 
     The unit genes are first split into temporary files by genome, so that all rows of a gene are
-    compared together without holding the table in memory. n_positions: unit -> number of positions.
-    Returns (unit overlaps, module overlaps, unit instances that are not primary)."""
+    compared together without holding the table in memory. The files are then read one by one to count
+    shared genes (_Overlaps) and to find instances that are not primary (_secondary_instances).
+
+    n_positions: unit -> number of positions.
+    Returns (unit overlaps, module overlaps, unit instances that are not primary).
+    """
     n_buckets = 1 + n_genes // OVERLAP_BUCKET_ROWS
     for chunk in pd.read_csv(unit_genes_path, sep='\t', usecols=['unit_instance', 'unit', 'seqID', 'unit_position'],
                              dtype=str, chunksize=SPLIT_CHUNK_ROWS):
@@ -1174,7 +1488,11 @@ def _find_overlaps(unit_genes_path: str, n_genes: int, n_positions: dict, direct
 
 
 def _write_primary(source: Path, path: str, secondary: set):
-    """Copy the unit instance rows in source to path, with header and the primary column added."""
+    """Write the final unit instance table, with a header and the primary column.
+
+    Which instances are primary is only known once all units are finished. The rows are therefore first
+    written to a temporary file (source), and copied from there to path line by line.
+    """
     with open(source) as rows, open(path, 'w') as out:
         out.write('\t'.join(UNIT_INSTANCE_COLUMNS) + '\n')
         for row in rows:
@@ -1183,7 +1501,10 @@ def _write_primary(source: Path, path: str, secondary: set):
 
 
 def _overlapping_units(unit_overlaps: pd.DataFrame) -> dict:
-    """{unit: comma-separated units with which it has a large overlap}."""
+    """Return {unit: comma-separated units with which it has a large overlap}, for the units table.
+
+    Goes through the flagged pairs of the unit overlap table and lists each unit with its partners.
+    """
     partners = defaultdict(list)
     for pair in unit_overlaps[unit_overlaps['large_overlap']].itertuples():
         partners[pair.unit_1].append(pair.unit_2)
@@ -1191,8 +1512,15 @@ def _overlapping_units(unit_overlaps: pd.DataFrame) -> dict:
     return {unit: ','.join(sorted(others, key=_unit_key)) for unit, others in partners.items()}
 
 
+# ======================================
+# aastk cugo_units_partition CLI FUNCTION
+# ======================================
 def _check_max_flank(genes_path: str, max_flank: int):
-    """Warn when max_flank differs from the number of flanking genes in the first rows of the instance gene table."""
+    """Warn when --max_flank differs from the value used to write the instance gene table.
+
+    The number of flanking genes before the first member of an instance shows which value was used; the
+    largest one in the first SPLIT_CHUNK_ROWS rows is compared with max_flank.
+    """
     head = pd.read_csv(genes_path, sep='\t', usecols=['instance', 'position', 'role'], nrows=SPLIT_CHUNK_ROWS)
     flanks = head[head['role'] == 'member'].groupby('instance', sort=False)['position'].min() - 1
     # the last instance may be cut off by nrows, but its first member is still its lowest position read
@@ -1213,18 +1541,25 @@ def partition_units(instances_path: str,
                     force: bool = False) -> tuple:
     """Step 3: partition every merged module into units and place the unit instances.
 
-    Reads the module instance and instance gene tables of module_instances(); max_gap and
-    max_flank must be the values used there (--cugo_border is read from the tables). Writes <dataset>_units.tsv (unit types), <dataset>_unit_positions.tsv
-    (consensus positions), <dataset>_unit_instances.tsv, <dataset>_unit_genes.tsv, and
-    <dataset>_unit_overlaps.tsv and <dataset>_module_overlaps.tsv (genes shared by pairs of
-    units and of merged modules; a module's genes are those at the positions of its units). The
-    primary column of the unit instances is False where a better unit instance covers the same genes.
+    Splits the module instance and instance gene tables of module_instances() by module, partitions the
+    modules in parallel (_partition_module), and then compares the units to find overlaps and the primary
+    instance at each locus (_find_overlaps). max_gap and max_flank must be the values used in
+    module_instances() (--cugo_border is read from the tables).
+
+    Writes <dataset>_units.tsv (unit types), <dataset>_unit_positions.tsv (consensus positions),
+    <dataset>_unit_instances.tsv, <dataset>_unit_genes.tsv, and <dataset>_unit_overlaps.tsv and
+    <dataset>_module_overlaps.tsv (genes shared by pairs of units and of merged modules; a module's
+    genes are those at the positions of its units). The primary column of the unit instances is False
+    where a better unit instance covers the same genes. Returns the paths in the order of UNIT_TABLES.
 
     Memory: the input tables are split into one temporary file per module (next to the output),
     each worker reads only its own module, at most TASKS_PER_THREAD modules per thread are in
     flight, and unit instances and genes are written as modules finish. Peak memory therefore
     follows the largest modules, not the size of the dataset.
     """
+    # ===============================
+    # Check options and set up output file paths
+    # ===============================
     if not 0.0 < unit_min_weight <= 1.0:
         raise ValueError('--unit_min_weight must be larger than 0 and at most 1')
     if not 0.0 < min_occupancy <= 1.0:
@@ -1241,6 +1576,9 @@ def partition_units(instances_path: str,
     paths = {name: ensure_path(output_dir, f'{dataset}_{name}.tsv', force=force)
              for name in UNIT_TABLES}
 
+    # ===============================
+    # Partition modules in parallel
+    # ===============================
     logger.info("Step 3: partitioning modules into units")
     _check_max_flank(genes_path, max_flank)
     units, positions = [], []
@@ -1275,11 +1613,17 @@ def partition_units(instances_path: str,
                     n_genes += n_rows
                     bar.update(1)
 
+        # ===============================
+        # Find overlaps and primary instances
+        # ===============================
         logger.info("Comparing units and modules for shared genes")
         unit_overlaps, module_overlaps, secondary = _find_overlaps(
             paths['unit_genes'], n_genes, {unit['unit']: unit['n_positions'] for unit in units}, tmp)
         _write_primary(tmp / 'unit_instances.tsv', paths['unit_instances'], secondary)
 
+    # ===============================
+    # Write overlap, unit and position tables
+    # ===============================
     unit_overlaps.to_csv(paths['unit_overlaps'], sep='\t', index=False, float_format='%.4f')
     module_overlaps.to_csv(paths['module_overlaps'], sep='\t', index=False, float_format='%.4f')
     units = pd.DataFrame(units, columns=UNIT_COLUMNS)
@@ -1304,19 +1648,31 @@ def partition_units(instances_path: str,
     return tuple(paths.values())
 
 
+# ======================================
+# aastk cugo_units_export CLI FUNCTION
+# ======================================
 SEQUENCE_BATCH = 900           # proteins per database query
 
 
 def _sequences_dir(output_dir: str, dataset: str) -> Path:
+    """Return the directory of the exported sequences: <dataset>_unit_sequences in the output directory."""
     return Path(output_dir or '.') / f'{dataset}_unit_sequences'
 
 
 def _exported_files(directory: Path) -> list:
-    """FASTA files written by an earlier export_unit_sequences() run."""
+    """List the FASTA files written by an earlier export_unit_sequences() run.
+
+    Recognises them by their name and location (<unit>/<unit>_pos<position>.faa), so other files in the
+    directory are never mistaken for exported ones.
+    """
     return sorted(directory.glob('M*_U*/M*_U*_pos*.faa'))
 
 
 def _check_export_dir(directory: Path, force: bool):
+    """Stop when an export would overwrite an earlier one, unless force is set.
+
+    Raises a FileExistsError if the directory holds exported FASTA files, or if its path is a file.
+    """
     if directory.exists() and not directory.is_dir():
         raise FileExistsError(f"Path already exists and is not a directory: {directory}")
     if not force and _exported_files(directory):
@@ -1324,8 +1680,14 @@ def _check_export_dir(directory: Path, force: bool):
 
 
 def _unit_members(unit_genes_path: str):
-    """Yield (unit, table of unit_position and seqID) for every unit, inserted genes left out. Holds one
-    unit at a time; the table must be grouped by unit, as written by partition_units()."""
+    """Go through the unit gene table unit by unit, leaving out inserted genes.
+
+    Reads the table in chunks and keeps the rows of the last unit of a chunk until the next one is read, as
+    that unit may continue there. Only one chunk and one unit are in memory. The table must be grouped by
+    unit, as written by partition_units(); a ValueError is raised if it is not.
+
+    Yields (unit, table with columns unit, seqID and unit_position).
+    """
     done, pending = set(), None
     for chunk in pd.read_csv(unit_genes_path, sep='\t', usecols=['unit', 'seqID', 'unit_position'], dtype=str,
                              keep_default_na=False, chunksize=SPLIT_CHUNK_ROWS):
@@ -1343,7 +1705,11 @@ def _unit_members(unit_genes_path: str):
 
 
 def _read_sequences(conn, seq_ids: list) -> dict:
-    """{seqID: protein sequence} of the proteins that have a sequence in the database."""
+    """Return {seqID: protein sequence} of the proteins that have a sequence in the database.
+
+    Queries SEQUENCE_BATCH proteins at a time, as SQLite limits the number of values in a query, and
+    decompresses the stored sequences.
+    """
     sequences = {}
     for start in range(0, len(seq_ids), SEQUENCE_BATCH):
         batch = seq_ids[start:start + SEQUENCE_BATCH]
@@ -1357,15 +1723,22 @@ def export_unit_sequences(db_path: str,
                           unit_genes_path: str,
                           output_dir: str = None,
                           force: bool = False) -> str:
-    """Write the protein sequences of all members of all units as FASTA files, one directory per unit.
+    """Write the protein sequences of all members of all units as FASTA files (aastk cugo_units_export).
+
+    Goes through the unit gene table of partition_units() unit by unit, reads the sequences of the genes at
+    each position from the database and writes them to one directory per unit with one file per position:
+    <dataset>_unit_sequences/<unit>/<unit>_pos<position>.faa, with seqIDs as headers.
 
     Members are the proteins at the positions of a unit, in all its instances; inserted genes are left
-    out. Reads the unit gene table of partition_units() and writes
-    <dataset>_unit_sequences/<unit>/<unit>_pos<position>.faa, with seqIDs as headers. A protein that is
-    in several units is written for each of them. With force, FASTA files of an earlier export in the
-    same directory are removed first, so no files of units that no longer exist stay behind.
+    out. A protein that is in several units is written for each of them. With force, FASTA files of an
+    earlier export in the same directory are removed first, so no files of units that no longer exist
+    stay behind.
 
-    Returns the path of the <dataset>_unit_sequences directory."""
+    Returns the path of the <dataset>_unit_sequences directory.
+    """
+    # ===============================
+    # Check input and output directory
+    # ===============================
     for path in (db_path, unit_genes_path):
         if not Path(path).is_file():
             raise FileNotFoundError(f"Not found: {path}")
@@ -1377,6 +1750,9 @@ def export_unit_sequences(db_path: str,
     n_files, n_sequences, n_missing = 0, 0, 0
     conn = _connect_readonly(db_path)
     try:
+        # ===============================
+        # Check the database and remove an earlier export
+        # ===============================
         # find out that the database does not fit the table before an earlier export is removed
         head = pd.read_csv(unit_genes_path, sep='\t', usecols=['seqID'], dtype=str, nrows=SEQUENCE_BATCH)
         if len(head) and not _read_sequences(conn, head['seqID'].tolist()):
@@ -1391,6 +1767,9 @@ def export_unit_sequences(db_path: str,
                 if not any(unit_dir.iterdir()):
                     unit_dir.rmdir()
 
+        # ===============================
+        # Write one FASTA file per unit position
+        # ===============================
         directory.mkdir(parents=True, exist_ok=True)
         for unit, members in tqdm(_unit_members(unit_genes_path), total=n_units, desc='Exporting unit sequences',
                                   unit='unit'):
@@ -1416,6 +1795,9 @@ def export_unit_sequences(db_path: str,
     return str(directory)
 
 
+# ======================================
+# aastk cugo_units CLI FUNCTION
+# ======================================
 def cugo_units(db_path: str,
                cog_nodes: str = None,
                kegg_nodes: str = None,
@@ -1434,9 +1816,17 @@ def cugo_units(db_path: str,
                export: bool = False,
                threads: int = 1,
                force: bool = False) -> tuple:
-    """Run steps 1-3: merge modules, locate module instances, partition modules into units.
+    """Go from network modules to genomic units: run steps 1-3 (aastk cugo_units).
 
-    With export, also write the protein sequences of the units (see export_unit_sequences)."""
+    Checks the options and existing output first, so a long run does not fail at the end. Then merges the
+    modules and locates their instances (module_instances) and partitions the modules into units
+    (partition_units). With export, also writes the protein sequences of the units (export_unit_sequences).
+
+    Returns the paths of the unit tables, in the order of UNIT_TABLES.
+    """
+    # ===============================
+    # Check options and existing output
+    # ===============================
     if not 0.0 < unit_min_weight <= 1.0:
         raise ValueError('--unit_min_weight must be larger than 0 and at most 1')
     if not 0.0 < min_occupancy <= 1.0:
@@ -1447,6 +1837,10 @@ def cugo_units(db_path: str,
         ensure_path(output_dir, f'{dataset}_{name}.tsv', force=force)
     if export:
         _check_export_dir(_sequences_dir(output_dir, dataset), force)
+
+    # ===============================
+    # Run steps 1-3 and export
+    # ===============================
     _, instances_path, genes_path = module_instances(
         db_path=db_path, cog_nodes=cog_nodes, kegg_nodes=kegg_nodes, pfam_nodes=pfam_nodes,
         output_dir=output_dir, genome_id_list=genome_id_list, taxonomy_list=taxonomy_list,

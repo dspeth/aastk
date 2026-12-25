@@ -44,6 +44,9 @@ from aastk.db.schema import ANNOTATION_COLUMNS, TAXONOMY_COLUMNS
 
 logger = logging.getLogger(__name__)
 
+# ======================================
+# Settings and table columns
+# ======================================
 SQL_BATCH_SIZE = 900
 GENOMES_PER_TASK = 50
 TASKS_PER_THREAD = 2           # tasks submitted but not yet consumed, per thread (bounds memory)
@@ -67,25 +70,43 @@ DEFINITION_TABLES = {
 TAXONOMY_RANKS = [col for col in TAXONOMY_COLUMNS if col != 'genome_ID']
 
 
+# ======================================
+# General helper functions
+# ======================================
 def _connect_readonly(db_path: str) -> sqlite3.Connection:
+    """Open the database without any chance of changing it.
+
+    Connects through an SQLite URI with mode=ro, so writing is refused and a wrong path raises an error
+    instead of creating an empty database.
+    """
     return sqlite3.connect(f'{Path(db_path).resolve().as_uri()}?mode=ro', uri=True)
 
 
 def _read_list(path: str) -> list:
+    """Read a list of values (genome IDs or taxa) from a text file.
+
+    Takes one value per line, trims whitespace and skips empty lines.
+    """
     with open(path, 'r') as f:
         return [line.strip() for line in f if line.strip()]
 
 
 def split_annotation(annotation: str) -> tuple:
-    """Return the distinct annotations of a protein: 'A!!!B' -> ('A', 'B')."""
+    """Return the distinct annotations of a protein: 'A!!!B' -> ('A', 'B').
+
+    Splits the database value at ANNOTATION_SEPARATOR and drops repeats, keeping the original order.
+    """
     return tuple(dict.fromkeys(annotation.split(ANNOTATION_SEPARATOR)))
 
 
 def _ordered_results(executor, function, tasks, threads: int):
-    """Yield function(*task) for each task in task order, with at most TASKS_PER_THREAD tasks per
-    thread submitted but not yet yielded. Unlike executor.map, which submits every task at once,
-    finished results cannot pile up while the caller is still processing earlier ones, so memory
-    does not grow with the number of tasks."""
+    """Run a function on many tasks in parallel and yield the results in task order, with bounded memory.
+
+    At most TASKS_PER_THREAD tasks per thread are submitted but not yet yielded; a new task is submitted
+    each time a result is taken. Unlike executor.map, which submits every task at once, finished results
+    cannot pile up while the caller is still processing earlier ones, so memory does not grow with the
+    number of tasks.
+    """
     window = max(1, threads) * TASKS_PER_THREAD
     tasks = iter(tasks)
     pending = deque(executor.submit(function, *task) for task in islice(tasks, window))
@@ -96,7 +117,14 @@ def _ordered_results(executor, function, tasks, threads: int):
         yield result
 
 
+# ======================================
+# Check options and select genomes
+# ======================================
 def _resolve_edge_types(edge_types: str) -> list:
+    """Translate the --edge_types option into the list of edge types to process.
+
+    'both' becomes all EDGE_TYPES and a single type a list of one; any other value raises a ValueError.
+    """
     if edge_types == 'both':
         return list(EDGE_TYPES)
     if edge_types in EDGE_TYPES:
@@ -105,6 +133,11 @@ def _resolve_edge_types(edge_types: str) -> list:
 
 
 def _validate_filters(min_edge_count: int, min_weight_high: float, min_weight_low: float):
+    """Stop with a clear error when an edge filter has an impossible value.
+
+    Checks that the minimum count is at least 1 and that both minimum weights, which are fractions, lie
+    between 0 and 1.
+    """
     if min_edge_count < 1:
         raise ValueError('--min_edge_count must be at least 1')
     for name, value in (('--min_weight_high', min_weight_high), ('--min_weight_low', min_weight_low)):
@@ -114,8 +147,14 @@ def _validate_filters(min_edge_count: int, min_weight_high: float, min_weight_lo
 
 def _partition_filters(partition: bool, types: list, min_edge_count: int, min_weight_low: float,
                        partition_min_edge_count: int, partition_min_weight_low: float) -> tuple:
-    """Check the partition options; return the partition thresholds. The defaults are raised to the
-    edge filters where those are stricter, so by default modules rest on written edges only."""
+    """Check the --partition options and return the thresholds for edges that form modules.
+
+    Thresholds that are not given get the defaults PARTITION_MIN_EDGE_COUNT and PARTITION_MIN_WEIGHT_LOW,
+    raised to the edge filters where those are stricter, so by default modules rest on written edges only.
+    Raises a ValueError for thresholds without --partition and for --partition without cugo edges.
+
+    Returns (minimum count, minimum weight_low), or (None, None) without partition.
+    """
     if not partition:
         if partition_min_edge_count is not None or partition_min_weight_low is not None:
             raise ValueError('--partition_min_edge_count and --partition_min_weight_low need --partition')
@@ -137,7 +176,13 @@ def select_genomes(db_path: str,
                    genome_id_list: str = None,
                    taxonomy_list: str = None,
                    taxonomy_column: str = None) -> list:
-    """Return the genome IDs to include, optionally restricted by genome ID and/or taxon lists."""
+    """Return the genome IDs to include, optionally restricted by genome ID and/or taxon lists.
+
+    Starts from all genomes in genome_data. With a taxonomy list, keeps the genomes whose taxon at rank
+    taxonomy_column is in the list (queried in batches of SQL_BATCH_SIZE values); with a genome ID list,
+    keeps the genomes in that list. Requested genomes that are not available are skipped with a warning,
+    and an empty selection raises a RuntimeError.
+    """
     if bool(taxonomy_list) != bool(taxonomy_column):
         raise ValueError("--taxonomy_list and --taxonomy_column must be provided together")
     if taxonomy_column and taxonomy_column not in TAXONOMY_RANKS:
@@ -174,9 +219,18 @@ def select_genomes(db_path: str,
     return genomes
 
 
+# ======================================
+# Count annotation co-occurrence
+# ======================================
 def _single_protein_pairs(proteins: list) -> set:
-    """Annotation pairs (both directions) of a CUGO unit that occur together in one protein only.
-    proteins: the annotations of each protein in the unit."""
+    """Find the annotation pairs of a CUGO unit that occur together in one protein only.
+
+    Such pairs say something about one protein, not about neighbouring genes, so they do not become cugo
+    edges. A pair is reported when both annotations are on the same protein and on no other protein of
+    the unit. CUGO units in which every protein has a single annotation are skipped right away.
+
+    proteins: the annotations of each protein in the unit. Returns a set with both directions of each pair.
+    """
     if all(len(annotations) == 1 for annotations in proteins):
         return set()
     n_proteins = Counter(a for annotations in proteins for a in annotations)
@@ -190,8 +244,17 @@ def _count_genome_batch(db_path: str,
                         cugo_range: int,
                         cugo_edges: bool,
                         genome_edges: bool) -> dict:
-    """Collect node counts, directed CUGO co-occurrence counts and per-genome annotation sets
-    for a batch of genomes (process worker)."""
+    """Count annotations and their co-occurrences in a batch of genomes (process worker).
+
+    For each genome, the annotated proteins are read with a range scan on the primary key and grouped by
+    CUGO unit (contig, cugo_number). Every annotation is counted per protein, per CUGO unit and per genome.
+    For cugo edges, each annotation of a unit is then paired with all other annotations in that unit and in
+    the units up to cugo_range before and after it on the same contig, except pairs found together only
+    within a single protein (see _single_protein_pairs). For genome edges, the set of annotations in each genome is
+    returned and counted by the main process.
+
+    Returns a dict of Counters and totals that can be added up over batches.
+    """
     counts = {
         'node_protein': Counter(),
         'node_cugo': Counter(),
@@ -218,6 +281,9 @@ def _count_genome_batch(db_path: str,
     conn = _connect_readonly(db_path)
     try:
         for genome_id in genome_ids:
+            # ===============================
+            # Read proteins and group them by CUGO unit
+            # ===============================
             unit_proteins = defaultdict(list)
             for parent_id, cugo_number, annotation in conn.execute(
                     query, (f'{genome_id}___', f'{genome_id}__`')):
@@ -230,6 +296,9 @@ def _count_genome_batch(db_path: str,
                 continue
             units = {unit: set().union(*proteins) for unit, proteins in unit_proteins.items()}
 
+            # ===============================
+            # Count annotations per CUGO unit and per genome
+            # ===============================
             genome_annotations = set()
             for annotations in units.values():
                 counts['node_cugo'].update(annotations)
@@ -240,6 +309,9 @@ def _count_genome_batch(db_path: str,
             if genome_edges:
                 counts['genome_sets'].append(tuple(genome_annotations))
 
+            # ===============================
+            # Count pairs within cugo_range CUGO units
+            # ===============================
             if cugo_edges:
                 genome_pairs = set()
                 for (parent_id, cugo_number), annotations in units.items():
@@ -264,21 +336,36 @@ def _count_genome_batch(db_path: str,
 
 
 class _GenomeMatrix:
-    """Accumulates the annotation x annotation genome co-occurrence matrix as A += X^T X over
-    chunks of genomes, where X is the genome x annotation presence matrix."""
+    """Counts in how many genomes each pair of annotations occurs together.
+
+    Accumulates the annotation x annotation matrix as A += X^T X over chunks of genomes, where X is the
+    genome x annotation presence matrix. One matrix product per chunk is much faster than counting pairs
+    one by one, and only the matrix and one chunk of genomes are in memory.
+    """
 
     def __init__(self):
+        """Start with an empty matrix, no known annotations and an empty buffer of genomes."""
         self.index = {}
         self.names = []
         self.matrix = np.zeros((0, 0), dtype=np.float32)
         self.buffer = []
 
     def add(self, genome_sets: list):
+        """Add the annotation sets of a batch of genomes.
+
+        The sets are buffered and only counted once GENOME_MATRIX_CHUNK genomes have been collected.
+        """
         self.buffer.extend(genome_sets)
         if len(self.buffer) >= GENOME_MATRIX_CHUNK:
             self.flush()
 
     def flush(self):
+        """Count the buffered genomes and empty the buffer.
+
+        New annotations get the next free row and column; when the matrix is full it is copied to one of at
+        least twice the size, so it rarely has to grow. The presence matrix of the buffered genomes is then
+        multiplied with itself and added to the counts.
+        """
         if not self.buffer:
             return
         for annotations in self.buffer:
@@ -302,6 +389,10 @@ class _GenomeMatrix:
         self.buffer = []
 
     def result(self) -> tuple:
+        """Return (annotation names, matrix) after counting the genomes still in the buffer.
+
+        The matrix is cut down from its reserved size to the annotations in use.
+        """
         self.flush()
         n = len(self.names)
         return self.names, self.matrix[:n, :n]
@@ -315,10 +406,18 @@ def cooccurrence(db_path: str,
                  threads: int = 1) -> dict:
     """Count annotation occurrences and co-occurrences across the given genomes.
 
+    Splits the genomes into batches of GENOMES_PER_TASK, counts the batches in parallel processes
+    (_count_genome_batch) and adds up the results as they come in. Genome co-occurrence is counted in the
+    main process as a matrix (_GenomeMatrix), because many more pairs of
+    annotations share a genome than a CUGO unit.
+
     Returns a dict with node Counters (node_protein, node_cugo, node_genome), CUGO edge Counters
     (cugo_directed, cugo_pair_genomes) and, for genome edges, genome_names / genome_matrix
     (annotation x annotation genome co-occurrence counts, diagonal = genomes per annotation).
     """
+    # ===============================
+    # Check options
+    # ===============================
     annotation_column = f'{annotation_source}_ID'
     if annotation_column not in ANNOTATION_COLUMNS:
         raise ValueError('Invalid annotation source. Please select one of the following: COG, KEGG, Pfam')
@@ -331,6 +430,9 @@ def cooccurrence(db_path: str,
     cugo_edges = 'cugo' in types
     genome_edges = 'genome' in types
 
+    # ===============================
+    # Count batches of genomes in parallel and add them up
+    # ===============================
     batches = [genome_ids[i:i + GENOMES_PER_TASK] for i in range(0, len(genome_ids), GENOMES_PER_TASK)]
     totals = None
     genome_matrix = _GenomeMatrix() if genome_edges else None
@@ -363,8 +465,16 @@ def cooccurrence(db_path: str,
     return totals
 
 
+# ======================================
+# Edge tables
+# ======================================
 def _edge_table(source, target, edge_type, source_count, target_count,
                 source_total, target_total, genome_count) -> pd.DataFrame:
+    """Build an edge table with the same columns and weights for both edge types.
+
+    Divides the count of each annotation of a pair by its total number of occurrences, which gives the two
+    fractions; weight_high and weight_low are the larger and the smaller of these.
+    """
     source_count = np.asarray(source_count, dtype=np.int64)
     target_count = np.asarray(target_count, dtype=np.int64)
     source_fraction = source_count / np.asarray(source_total, dtype=np.float64)
@@ -384,7 +494,12 @@ def _edge_table(source, target, edge_type, source_count, target_count,
 
 
 def cugo_edge_table(counts: dict) -> pd.DataFrame:
-    """Edges between annotations within --cugo_range CUGO units; fractions relative to CUGO units."""
+    """Build the table of cugo edges: annotations within --cugo_range CUGO units of each other.
+
+    Takes every pair that is linked in at least one genome. The count of an annotation is the number of its
+    CUGO units that have the other annotation nearby, and its fraction is relative to all CUGO units that
+    hold it. Pairs are in alphabetical order.
+    """
     directed = counts['cugo_directed']
     node_cugo = counts['node_cugo']
     pairs = sorted(counts['cugo_pair_genomes'])
@@ -401,7 +516,12 @@ def cugo_edge_table(counts: dict) -> pd.DataFrame:
 
 
 def genome_edge_table(counts: dict, min_edge_count: int = 1) -> pd.DataFrame:
-    """Edges between annotations in the same genome; fractions relative to genomes."""
+    """Build the table of genome edges: annotations that occur in the same genome.
+
+    Reads the pairs with at least min_edge_count shared genomes from the upper triangle of the genome
+    matrix, so each pair is taken once, and orients them alphabetically. Fractions are relative to the
+    number of genomes with each annotation, which is on the diagonal of the matrix.
+    """
     names = np.array(counts['genome_names'], dtype=object)
     matrix = counts['genome_matrix']
     totals = np.diag(matrix)
@@ -422,8 +542,15 @@ def genome_edge_table(counts: dict, min_edge_count: int = 1) -> pd.DataFrame:
     )
 
 
+# ======================================
+# Annotation definitions
+# ======================================
 def _fetch_definitions(db_path: str, annotation_source: str) -> dict:
-    """Return {annotation: definition} if the database holds a definitions table for this source."""
+    """Return {annotation: definition}, used to describe the nodes in the node table.
+
+    Reads the definition table of the annotation source (see DEFINITION_TABLES). Returns an empty dict when
+    the source has no such table (Pfam) or the database does not contain it.
+    """
     if annotation_source not in DEFINITION_TABLES:
         return {}
     table, id_column, definition_column = DEFINITION_TABLES[annotation_source]
@@ -439,7 +566,14 @@ def _fetch_definitions(db_path: str, annotation_source: str) -> dict:
         conn.close()
 
 
+# ======================================
+# GraphML export
+# ======================================
 def _graphml_type(series: pd.Series) -> str:
+    """Return the GraphML attribute type of a table column.
+
+    Integer columns become 'long', floating point columns 'double' and all others 'string'.
+    """
     if series.dtype.kind in 'iu':
         return 'long'
     if series.dtype.kind == 'f':
@@ -448,15 +582,22 @@ def _graphml_type(series: pd.Series) -> str:
 
 
 def _graphml_value(value) -> str:
+    """Format a single table value for GraphML.
+
+    Floating point numbers are shortened to 6 significant digits; in all other values the characters that
+    have a meaning in XML are escaped.
+    """
     if isinstance(value, (float, np.floating)):
         return f'{value:.6g}'
     return escape(str(value))
 
 
 def write_graphml(nodes: pd.DataFrame, edges: pd.DataFrame, graphml_path: str):
-    """Write the network as undirected GraphML with all node and edge table columns as attributes.
+    """Write the network as undirected GraphML, to open it in Cytoscape, Gephi, networkx or igraph.
 
-    A pair linked by both edge types gets two parallel edges, told apart by the edge_type attribute.
+    Declares every column of the node and edge tables as an attribute, then writes the nodes and edges row
+    by row; missing values, such as the module of an annotation without one, are left out. A pair linked by
+    both edge types gets two parallel edges, told apart by the edge_type attribute.
     """
     node_attributes = [col for col in nodes.columns if col != 'annotation']
     edge_attributes = [col for col in edges.columns if col not in ('source', 'target')]
@@ -488,12 +629,18 @@ def write_graphml(nodes: pd.DataFrame, edges: pd.DataFrame, graphml_path: str):
         f.write('  </graph>\n</graphml>\n')
 
 
+# ======================================
+# Partition the network into modules
+# ======================================
 def cugo_modules(edges: pd.DataFrame) -> tuple:
-    """Partition annotations into connected components of the cugo edges.
+    """Partition annotations into modules: connected components of the cugo edges.
 
-    Returns ({annotation: module}, module table); cugo_edges and mean_weight_low in the module
-    table describe the edges used for the partition. Modules are numbered 1, 2, ... by decreasing
-    size (ties broken by first member name); annotations without cugo edges get no module.
+    Builds a sparse adjacency matrix of the given edges and finds its connected components, so two
+    annotations are in one module when a chain of edges links them. Modules are numbered 1, 2, ... by
+    decreasing size (ties broken by first member name); annotations without cugo edges get no module.
+
+    Returns ({annotation: module}, module table); cugo_edges and mean_weight_low in the module table
+    describe the edges used for the partition.
     """
     cugo = edges[edges['edge_type'] == 'cugo']
     if cugo.empty:
@@ -525,6 +672,9 @@ def cugo_modules(edges: pd.DataFrame) -> tuple:
     return module, modules[MODULE_COLUMNS]
 
 
+# ======================================
+# Write node, edge and module tables
+# ======================================
 def write_network(counts: dict,
                   output_dir: str,
                   dataset: str,
@@ -539,19 +689,22 @@ def write_network(counts: dict,
                   partition_min_weight_low: float = None,
                   db_path: str = None,
                   force: bool = False) -> tuple:
-    """Write the node and edge tables of the network as TSV, and optionally as GraphML.
+    """Write the node and edge tables of the network as TSV, and optionally modules and GraphML.
 
-    An edge is written when min(source_count, target_count) >= min_edge_count and its
-    weight_high and weight_low reach the given minimums. All annotations are written as nodes,
-    with per-edge-type degrees computed from the edges that are written.
+    Builds the edge table of each edge type from the counts, finds the modules, applies the edge filters
+    and describes the nodes. An edge is written when min(source_count, target_count) >= min_edge_count and
+    its weight_high and weight_low reach the given minimums. All annotations are written as nodes, with
+    per-edge-type degrees computed from the edges that are written.
 
-    With partition, annotations are split into modules: the connected components of the cugo
-    edges with min(source_count, target_count) >= partition_min_edge_count,
-    weight_low >= partition_min_weight_low and weight_high >= min_weight_high. The first two
-    default to PARTITION_MIN_EDGE_COUNT and PARTITION_MIN_WEIGHT_LOW, or to the edge filters if
-    those are stricter; when given they are independent of the edge filters, so a strict
-    partition can be combined with a permissive edge table. Modules are added to the nodes (module, module_size), to the written cugo
-    edges that were used for the partition (module), and written as a module table.
+    With partition, annotations are split into modules: the connected components of the cugo edges with
+    min(source_count, target_count) >= partition_min_edge_count, weight_low >= partition_min_weight_low and
+    weight_high >= min_weight_high. The first two default to PARTITION_MIN_EDGE_COUNT and
+    PARTITION_MIN_WEIGHT_LOW, or to the edge filters if those are stricter; when given they are independent
+    of the edge filters, so a strict partition can be combined with a permissive edge table. Modules are
+    added to the nodes (module, module_size), to the written cugo edges that were used for the partition
+    (module), and written as a module table.
+
+    Returns (node table path, edge table path).
     """
     _validate_filters(min_edge_count, min_weight_high, min_weight_low)
     types = _resolve_edge_types(edge_types)
@@ -560,6 +713,9 @@ def write_network(counts: dict,
     edges_path = ensure_path(output_dir, f'{dataset}_network_edges.tsv', force=force)
     nodes_path = ensure_path(output_dir, f'{dataset}_network_nodes.tsv', force=force)
 
+    # ===============================
+    # Build the edge table
+    # ===============================
     tables = []
     if 'cugo' in types:
         tables.append(cugo_edge_table(counts))
@@ -567,6 +723,9 @@ def write_network(counts: dict,
         tables.append(genome_edge_table(counts, min_edge_count=min_edge_count))
     edges = pd.concat(tables, ignore_index=True)
 
+    # ===============================
+    # Partition annotations into modules
+    # ===============================
     if partition:
         min_count = np.minimum(edges['source_count'], edges['target_count'])
         in_partition = ((edges['edge_type'] == 'cugo')
@@ -576,6 +735,9 @@ def write_network(counts: dict,
         module, modules = cugo_modules(edges[in_partition])
         edges['module'] = edges['source'].map(module).where(in_partition).astype('Int64')
 
+    # ===============================
+    # Filter and write edges
+    # ===============================
     keep = ((np.minimum(edges['source_count'], edges['target_count']) >= min_edge_count)
             & (edges['weight_high'] >= min_weight_high)
             & (edges['weight_low'] >= min_weight_low))
@@ -583,6 +745,9 @@ def write_network(counts: dict,
                                     ascending=[True, False, False, True, True])
     edges.to_csv(edges_path, sep='\t', index=False, float_format='%.4f')
 
+    # ===============================
+    # Describe and write nodes
+    # ===============================
     node_protein = counts['node_protein']
     nodes = pd.DataFrame({'annotation': sorted(node_protein, key=lambda a: (-node_protein[a], a))})
     nodes['protein_count'] = nodes['annotation'].map(node_protein)
@@ -600,6 +765,9 @@ def write_network(counts: dict,
         nodes['definition'] = nodes['annotation'].map(definitions).fillna('')
     nodes.to_csv(nodes_path, sep='\t', index=False)
 
+    # ===============================
+    # Write modules and GraphML
+    # ===============================
     if partition:
         modules_path = ensure_path(output_dir, f'{dataset}_network_modules.tsv', force=force)
         modules.to_csv(modules_path, sep='\t', index=False, float_format='%.4f')
@@ -621,6 +789,9 @@ def write_network(counts: dict,
     return nodes_path, edges_path
 
 
+# ======================================
+# aastk network CLI FUNCTION
+# ======================================
 def network(db_path: str,
             annotation_source: str = 'COG',
             output_dir: str = None,
@@ -638,7 +809,18 @@ def network(db_path: str,
             partition_min_weight_low: float = None,
             threads: int = 1,
             force: bool = False) -> tuple:
-    """Build an annotation co-occurrence network (cugo and/or genome edges) and write node/edge TSV tables."""
+    """Build an annotation co-occurrence network and write its tables (aastk network).
+
+    Checks the options and existing output first, so a long run does not fail at the end. Then selects the
+    genomes, counts how often annotations occur together in CUGO units and/or genomes (cooccurrence) and
+    writes the network (write_network). Output files are named after the database, the genome and taxonomy
+    lists, the annotation source and the CUGO range.
+
+    Returns (node table path, edge table path).
+    """
+    # ===============================
+    # Check options
+    # ===============================
     if not Path(db_path).is_file():
         raise FileNotFoundError(f"Database not found: {db_path}")
     types = _resolve_edge_types(edge_types)
@@ -648,6 +830,9 @@ def network(db_path: str,
     _partition_filters(partition, types, min_edge_count, min_weight_low,
                        partition_min_edge_count, partition_min_weight_low)
 
+    # ===============================
+    # Output file names
+    # ===============================
     name_parts = [Path(db_path).name.split('.')[0]]
     for filter_path in (genome_id_list, taxonomy_list):
         if filter_path:
@@ -665,6 +850,9 @@ def network(db_path: str,
     if partition:
         ensure_path(output_dir, f'{dataset}_network_modules.tsv', force=force)
 
+    # ===============================
+    # Select genomes, count and write the network
+    # ===============================
     logger.info("Selecting genomes...")
     genome_ids = select_genomes(db_path=db_path,
                                 genome_id_list=genome_id_list,
@@ -697,7 +885,7 @@ def network(db_path: str,
 
 
 # ======================================
-# network_plot: ego network and heatmap
+# network_plot: settings
 # ======================================
 PLOT_TYPES = ['ego', 'heatmap']
 PLOT_WEIGHTS = ['weight_low', 'weight_high', 'fraction']
@@ -707,11 +895,23 @@ NO_MODULE_COLOUR = 'white'
 OTHER_MODULE_COLOUR = '#bbbbbb'
 
 
+# ======================================
+# network_plot: read tables and name output
+# ======================================
 def _safe_name(values: list, max_length: int = 60) -> str:
+    """Turn a list of annotations into text that can be used in a file name.
+
+    Joins them with '_', replaces every run of other special characters by '-' and cuts the result to
+    max_length characters.
+    """
     return re.sub(r'[^A-Za-z0-9._-]+', '-', '_'.join(values))[:max_length]
 
 
 def _dataset_from_edges(edges_path: str) -> str:
+    """Return the dataset name of an edge table, used to name and title the plots.
+
+    Removes '_network_edges.tsv' from the file name, or only the extension if the file is named otherwise.
+    """
     name = Path(edges_path).name
     suffix = '_network_edges.tsv'
     return name[:-len(suffix)] if name.endswith(suffix) else Path(edges_path).stem
@@ -722,7 +922,12 @@ def load_edges(edges_path: str,
                min_edge_count: int = 1,
                min_weight_high: float = 0.0,
                min_weight_low: float = 0.0) -> pd.DataFrame:
-    """Read a network edge table in chunks, keeping only edges of the given types that pass the filters."""
+    """Read the edges to plot from a network edge table.
+
+    Reads the table in chunks of EDGE_READ_CHUNK rows and keeps only the edges of the given types that pass
+    the filters, so a large table does not have to fit in memory. Raises an error if columns are missing or
+    if no edges are left.
+    """
     _validate_filters(min_edge_count, min_weight_high, min_weight_low)
     types = _resolve_edge_types(edge_types)
     kept = []
@@ -745,7 +950,11 @@ def load_edges(edges_path: str,
 
 
 def _default_nodes_path(edges_path: str) -> str:
-    """Node table that `network` writes next to an edge table; None if the edge table has another name."""
+    """Return the path of the node table that `network` writes next to an edge table.
+
+    Replaces '_network_edges.tsv' at the end of the path by '_network_nodes.tsv'; returns None if the edge
+    table has another name.
+    """
     edges_path = Path(edges_path)
     suffix = '_network_edges.tsv'
     if not edges_path.name.endswith(suffix):
@@ -754,6 +963,11 @@ def _default_nodes_path(edges_path: str) -> str:
 
 
 def load_nodes(nodes_path: str) -> pd.DataFrame:
+    """Read the node table, which provides node sizes and modules for the plots.
+
+    Returns a table indexed by annotation. The node table is optional: if it cannot be found, a warning is
+    given and None returned, and plots are made without node sizes and modules.
+    """
     if not nodes_path:
         logger.warning('The edge table is not named <dataset>_network_edges.tsv, so its node table cannot be found; '
                        'plotting without node sizes and modules (use --nodes_path to give the node table)')
@@ -768,8 +982,16 @@ def load_nodes(nodes_path: str) -> pd.DataFrame:
     return nodes
 
 
+# ======================================
+# network_plot: select and colour annotations
+# ======================================
 def module_members(nodes: pd.DataFrame, modules: list) -> list:
-    """Return the annotations of the given modules, module by module, largest protein count first."""
+    """Return the annotations of the given modules, to plot modules instead of single annotations.
+
+    Looks the modules up in the node table and lists their members module by module, largest protein count
+    first. Modules that do not exist are skipped with a warning; it is an error if none exist or if the
+    node table has no modules.
+    """
     if nodes is None or 'module' not in nodes.columns:
         raise ValueError('--modules needs a node table with modules; run network with --partition '
                          '(and pass --nodes_path if the node table is not next to the edge table)')
@@ -789,10 +1011,13 @@ def module_members(nodes: pd.DataFrame, modules: list) -> list:
 
 
 def module_colours(nodes: pd.DataFrame, names: list) -> tuple:
-    """Colour annotations by module: return (colour per name, legend handles), or (None, []).
+    """Colour annotations by module.
 
-    The modules with most annotations among `names` (at most MAX_MODULE_COLOURS) get their own
-    colour, other modules share a grey and annotations without a module are white."""
+    The modules with most annotations among `names` (at most MAX_MODULE_COLOURS) get their own colour,
+    other modules share a grey and annotations without a module are white.
+
+    Returns (colour per name, legend handles), or (None, []) if there are no modules to show.
+    """
     if nodes is None or 'module' not in nodes.columns:
         return None, []
     module = nodes['module'].reindex(names)
@@ -819,6 +1044,11 @@ def module_colours(nodes: pd.DataFrame, names: list) -> tuple:
 
 
 def _check_annotations(edges: pd.DataFrame, annotations: list) -> list:
+    """Return the requested annotations that can be plotted.
+
+    Keeps the annotations that are part of at least one edge, without repeats. The others are skipped with a
+    warning; it is an error if none are left.
+    """
     present = set(edges['source']) | set(edges['target'])
     found = [a for a in dict.fromkeys(annotations) if a in present]
     missing = [a for a in annotations if a not in present]
@@ -830,7 +1060,11 @@ def _check_annotations(edges: pd.DataFrame, annotations: list) -> list:
 
 
 def select_partners(edges: pd.DataFrame, annotations: list, top: int, weight: str) -> list:
-    """Return the top partners of the given annotations, ranked by their strongest edge."""
+    """Return the `top` partners of the given annotations, to add their closest neighbours to a plot.
+
+    Collects all edges of the given annotations, scores each partner by its strongest edge to any of them
+    and returns the best scoring ones, strongest first.
+    """
     if top <= 0:
         return []
     query = set(annotations)
@@ -841,11 +1075,15 @@ def select_partners(edges: pd.DataFrame, annotations: list, top: int, weight: st
     return list(scores.sort_values(ascending=False, kind='stable').head(top).index)
 
 
+# ======================================
+# network_plot: ego network
+# ======================================
 def _weight_matrix(edges: pd.DataFrame, names: list, weight: str) -> np.ndarray:
-    """Annotation x annotation matrix of an edge weight (NaN where there is no edge).
+    """Turn an edge table into an annotation x annotation matrix of an edge weight.
 
-    For weight='fraction', cell [i, j] is the fraction of annotation i's occurrences that
-    have annotation j as partner."""
+    Every edge fills the cells [i, j] and [j, i]; cells without an edge are NaN. For weight='fraction' the
+    two differ: cell [i, j] is the fraction of annotation i's occurrences that have annotation j as partner.
+    """
     index = {name: i for i, name in enumerate(names)}
     matrix = np.full((len(names), len(names)), np.nan)
     sub = edges[edges['source'].isin(index) & edges['target'].isin(index)]
@@ -861,7 +1099,12 @@ def _weight_matrix(edges: pd.DataFrame, names: list, weight: str) -> np.ndarray:
 
 
 def _stress_layout(distances: np.ndarray, iterations: int = 300) -> np.ndarray:
-    """2D layout approximating the given distances: classical MDS start, refined by SMACOF."""
+    """Place points in 2D so that their distances resemble the given distances.
+
+    Starts from classical multidimensional scaling (the two main eigenvectors of the centred distance
+    matrix) and improves it with a fixed number of SMACOF iterations, each of which lowers the difference
+    between the given distances and those in the plot. The result is the same in every run.
+    """
     n = distances.shape[0]
     if n == 1:
         return np.zeros((1, 2))
@@ -893,7 +1136,16 @@ def plot_ego_network(edges: pd.DataFrame,
                      weight: str,
                      title: str,
                      plot_path: str):
-    """Plot the annotations and their top partners, with all edges among them."""
+    """Plot the given annotations and their top partners, with all edges among them.
+
+    Selects the partners with the strongest edges, places the annotations with _stress_layout using
+    1 - strongest weight as distance, so strongly linked annotations sit close together, and draws the
+    edges and nodes. Line width shows the weight, line colour the edge type, node size the protein count
+    and node colour the module.
+    """
+    # ===============================
+    # Select annotations and their edges
+    # ===============================
     centres = _check_annotations(edges, annotations)
     names = centres + select_partners(edges, centres, top, weight)
     if len(names) == len(centres) and len(centres) == 1:
@@ -902,6 +1154,9 @@ def plot_ego_network(edges: pd.DataFrame,
     index = {name: i for i, name in enumerate(names)}
     sub = edges[edges['source'].isin(index) & edges['target'].isin(index)]
 
+    # ===============================
+    # Layout
+    # ===============================
     # layout: strongly linked annotations close together (distance = 1 - strongest weight)
     strength = np.zeros((len(names), len(names)))
     rows = sub['source'].map(index).to_numpy()
@@ -912,6 +1167,9 @@ def plot_ego_network(edges: pd.DataFrame,
     np.fill_diagonal(distances, 0.0)
     positions = _stress_layout(distances)
 
+    # ===============================
+    # Draw edges
+    # ===============================
     fig, ax = plt.subplots(figsize=(10, 10))
     types = sorted(sub['edge_type'].unique())
     cmap = plt.get_cmap('tab10')
@@ -923,6 +1181,11 @@ def plot_ego_network(edges: pd.DataFrame,
     pair_types = sub.groupby(['source', 'target'])['edge_type'].agg(lambda t: sorted(t)).to_dict()
 
     def segment(source, target, edge_type):
+        """Return the line (start, end) of an edge.
+
+        Pairs linked by several edge types get parallel lines: each line is moved sideways, at a right angle to
+        the edge, by a distance that depends on its edge type.
+        """
         start, end = positions[index[source]], positions[index[target]]
         shared = pair_types[(source, target)]
         if len(shared) == 1:
@@ -945,6 +1208,9 @@ def plot_ego_network(edges: pd.DataFrame,
     for w in (0.25, 0.5, 1.0):
         legend_handles.append(Line2D([0], [0], color='grey', lw=0.3 + 4.0 * w, label=f'{weight} = {w:g}'))
 
+    # ===============================
+    # Draw nodes and labels
+    # ===============================
     if nodes is not None and 'protein_count' in nodes.columns:
         counts = nodes['protein_count'].reindex(names).fillna(1).to_numpy(dtype=float)
         sizes = 40 + 460 * np.sqrt(counts / counts.max())
@@ -974,6 +1240,9 @@ def plot_ego_network(edges: pd.DataFrame,
         ax.annotate(name, (x, y), xytext=(0, 7), textcoords='offset points', ha='center',
                     fontsize=label_size, fontweight='bold' if centre else 'normal', zorder=4)
 
+    # ===============================
+    # Title, legend and output
+    # ===============================
     ax.set_title(title + (f'\n{size_note}' if size_note else ''), fontsize=11)
     ax.legend(handles=legend_handles, loc='upper left', bbox_to_anchor=(1.01, 1.0), frameon=False, fontsize=9)
     ax.set_aspect('equal')
@@ -983,21 +1252,30 @@ def plot_ego_network(edges: pd.DataFrame,
     plt.close(fig)
 
 
+# ======================================
+# network_plot: heatmap
+# ======================================
 def heatmap_data(edges: pd.DataFrame,
                  annotations: list,
                  top: int,
                  edge_types: str,
                  weight: str) -> tuple:
-    """Return (ordered names, matrix) for the heatmap.
+    """Select and order the annotations of a heatmap and return its values.
 
     Rows are the given annotations plus their top partners, or without annotations the `top`
     annotations with the highest degree. With both edge types, the upper triangle holds cugo
     weights and the lower triangle genome weights. Order follows average-linkage clustering
-    on 1 - weight (mean of the edge types, symmetrised for fractions)."""
+    on 1 - weight (mean of the edge types, symmetrised for fractions).
+
+    Returns (ordered names, matrix, order), with order the index of each row before clustering.
+    """
     types = _resolve_edge_types(edge_types)
     if weight == 'fraction' and len(types) > 1:
         raise ValueError("weight 'fraction' gives an asymmetric matrix; use it with a single --edge_types")
 
+    # ===============================
+    # Select annotations
+    # ===============================
     if annotations:
         selected = _check_annotations(edges, annotations)
         names = selected + select_partners(edges, selected, top, weight if weight != 'fraction' else 'weight_high')
@@ -1009,6 +1287,9 @@ def heatmap_data(edges: pd.DataFrame,
     if len(names) < 2:
         raise RuntimeError("Fewer than two annotations to show; add annotations or raise --top")
 
+    # ===============================
+    # Weights per edge type, ordered by clustering
+    # ===============================
     matrices = {edge_type: _weight_matrix(edges[edges['edge_type'] == edge_type], names, weight)
                 for edge_type in types}
 
@@ -1023,6 +1304,9 @@ def heatmap_data(edges: pd.DataFrame,
     names = [names[i] for i in order]
     matrices = {t: m[np.ix_(order, order)] for t, m in matrices.items()}
 
+    # ===============================
+    # Combine edge types in one matrix
+    # ===============================
     if len(types) == 2:
         upper = np.triu(np.ones((len(names), len(names)), dtype=bool), k=1)
         matrix = np.where(upper, matrices['cugo'], matrices['genome'])
@@ -1039,7 +1323,15 @@ def plot_heatmap(names: list,
                  title: str,
                  plot_path: str,
                  nodes: pd.DataFrame = None):
-    """Plot the heatmap; with modules in the node table, a colour strip marks each annotation's module."""
+    """Draw the matrix of heatmap_data() as a heatmap and save it.
+
+    Weights are coloured on a fixed scale from 0 to 1 and pairs without an edge are light grey. With modules
+    in the node table, a colour strip along both axes marks each annotation's module. Figure and label size
+    follow the number of annotations.
+    """
+    # ===============================
+    # Draw the matrix
+    # ===============================
     n = len(names)
     types = _resolve_edge_types(edge_types)
     colours, module_handles = module_colours(nodes, names)
@@ -1050,6 +1342,9 @@ def plot_heatmap(names: list,
     image = ax.imshow(np.ma.masked_invalid(matrix), cmap=cmap, vmin=0, vmax=1, interpolation='nearest')
     divider = make_axes_locatable(ax)
 
+    # ===============================
+    # Axis labels and module colours
+    # ===============================
     label_size = max(3, min(9, 500 / n))
     ax.set_xticks(range(n))
     ax.set_xticklabels(names, rotation=90, fontsize=label_size)
@@ -1070,6 +1365,9 @@ def plot_heatmap(names: list,
     label_ax.set_yticklabels(names, fontsize=label_size)
     label_ax.tick_params(length=0)
 
+    # ===============================
+    # Title, colour bar, legend and output
+    # ===============================
     if len(types) == 2:
         ax.plot([-0.5, n - 0.5], [-0.5, n - 0.5], color='white', lw=1)
         ax.text(n - 1, 0, 'cugo', ha='right', va='top', color='white', fontsize=10, fontweight='bold')
@@ -1089,6 +1387,9 @@ def plot_heatmap(names: list,
     plt.close(fig)
 
 
+# ======================================
+# aastk network_plot CLI FUNCTION
+# ======================================
 def network_plot(edges_path: str,
                  plot_type: str,
                  output_dir: str = None,
@@ -1103,18 +1404,26 @@ def network_plot(edges_path: str,
                  min_weight_low: float = 0.0,
                  svg: bool = False,
                  force: bool = False) -> list:
-    """Plot a network written by `network` as an ego network or a clustered heatmap.
+    """Plot a network written by `network` as an ego network or a clustered heatmap (aastk network_plot).
+
+    Checks the options, reads the node and edge tables, collects the requested annotations and module
+    members, and passes these on to the plot function.
 
     ego:     the given annotations and/or the members of the given modules, plus their `top`
              strongest partners, laid out so that strongly linked annotations sit close
              together, with all edges among them.
     heatmap: annotation x annotation weight matrix of the given annotations and/or module
              members plus their `top` partners, or of the `top` highest-degree annotations,
-             ordered by clustering.
+             ordered by clustering. The matrix is written as a table as well.
 
     If the node table holds modules (network --partition), nodes are coloured by module.
     Use --top 0 to show only the selected annotations / modules.
+
+    Returns the paths of the plots.
     """
+    # ===============================
+    # Check options
+    # ===============================
     if plot_type not in PLOT_TYPES:
         raise ValueError(f"Invalid plot_type '{plot_type}'. Must be one of: {', '.join(PLOT_TYPES)}")
     if weight not in PLOT_WEIGHTS:
@@ -1131,6 +1440,9 @@ def network_plot(edges_path: str,
             raise ValueError("weight 'fraction' is directional and only available for heatmaps")
     _validate_filters(min_edge_count, min_weight_high, min_weight_low)
 
+    # ===============================
+    # Read tables and collect annotations
+    # ===============================
     if nodes_path is None:
         nodes_path = _default_nodes_path(edges_path)
     nodes = load_nodes(nodes_path)
@@ -1144,6 +1456,9 @@ def network_plot(edges_path: str,
     types = [t for t in types if (edges['edge_type'] == t).any()]
     edge_types = types[0] if len(types) == 1 else 'both'
 
+    # ===============================
+    # Output file names
+    # ===============================
     dataset = _dataset_from_edges(edges_path)
     name_parts = [dataset, plot_type]
     if annotations:
@@ -1156,6 +1471,9 @@ def network_plot(edges_path: str,
     plot_paths = [ensure_path(output_dir, stem + ext, force=force) for ext in extensions]
     matrix_path = ensure_path(output_dir, stem + '.tsv', force=force) if plot_type == 'heatmap' else None
 
+    # ===============================
+    # Plot
+    # ===============================
     described = list(annotations or []) + [f'module {m}' for m in dict.fromkeys(modules or [])]
     if plot_type == 'ego':
         title = f"{dataset}: ego network of {', '.join(described)} ({weight})"
