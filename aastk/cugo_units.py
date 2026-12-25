@@ -44,6 +44,9 @@ genes shared by every pair of merged modules and every pair of units are written
 pairs that share at least LARGE_OVERLAP of the genes of the smaller one are flagged. No instance is
 removed; the primary column of the unit instance table marks the best unit instance at each locus,
 so counting only primary instances does not count overlapping instances twice (see _secondary_instances).
+
+With --export (or cugo_units_export on existing tables) the protein sequences of the units are written
+as FASTA files, one directory per unit with one file per unit position.
 """
 import logging
 import multiprocessing
@@ -61,7 +64,7 @@ from tqdm import tqdm
 
 from aastk.network import (ANNOTATION_SEPARATOR, _connect_readonly, _ordered_results, select_genomes,
                            split_annotation)
-from aastk.util import ensure_path
+from aastk.util import decompress_sequence, ensure_path
 
 logger = logging.getLogger(__name__)
 
@@ -1301,6 +1304,118 @@ def partition_units(instances_path: str,
     return tuple(paths.values())
 
 
+SEQUENCE_BATCH = 900           # proteins per database query
+
+
+def _sequences_dir(output_dir: str, dataset: str) -> Path:
+    return Path(output_dir or '.') / f'{dataset}_unit_sequences'
+
+
+def _exported_files(directory: Path) -> list:
+    """FASTA files written by an earlier export_unit_sequences() run."""
+    return sorted(directory.glob('M*_U*/M*_U*_pos*.faa'))
+
+
+def _check_export_dir(directory: Path, force: bool):
+    if directory.exists() and not directory.is_dir():
+        raise FileExistsError(f"Path already exists and is not a directory: {directory}")
+    if not force and _exported_files(directory):
+        raise FileExistsError(f"Unit sequences already exist in {directory}")
+
+
+def _unit_members(unit_genes_path: str):
+    """Yield (unit, table of unit_position and seqID) for every unit, inserted genes left out. Holds one
+    unit at a time; the table must be grouped by unit, as written by partition_units()."""
+    done, pending = set(), None
+    for chunk in pd.read_csv(unit_genes_path, sep='\t', usecols=['unit', 'seqID', 'unit_position'], dtype=str,
+                             keep_default_na=False, chunksize=SPLIT_CHUNK_ROWS):
+        if pending is not None:
+            chunk = pd.concat([pending, chunk])
+        if done & set(chunk['unit']):
+            raise ValueError(f"{unit_genes_path} is not grouped by unit")
+        last = chunk['unit'].iloc[-1]
+        for unit, group in chunk[chunk['unit'] != last].groupby('unit', sort=False):
+            done.add(unit)
+            yield unit, group[group['unit_position'] != 'insert']
+        pending = chunk[chunk['unit'] == last]
+    if pending is not None:
+        yield last, pending[pending['unit_position'] != 'insert']
+
+
+def _read_sequences(conn, seq_ids: list) -> dict:
+    """{seqID: protein sequence} of the proteins that have a sequence in the database."""
+    sequences = {}
+    for start in range(0, len(seq_ids), SEQUENCE_BATCH):
+        batch = seq_ids[start:start + SEQUENCE_BATCH]
+        placeholders = ','.join('?' * len(batch))
+        sequences.update((seq_id, decompress_sequence(blob)) for seq_id, blob in conn.execute(
+            f"SELECT seqID, protein_seq FROM protein_data WHERE seqID IN ({placeholders})", batch) if blob)
+    return sequences
+
+
+def export_unit_sequences(db_path: str,
+                          unit_genes_path: str,
+                          output_dir: str = None,
+                          force: bool = False) -> str:
+    """Write the protein sequences of all members of all units as FASTA files, one directory per unit.
+
+    Members are the proteins at the positions of a unit, in all its instances; inserted genes are left
+    out. Reads the unit gene table of partition_units() and writes
+    <dataset>_unit_sequences/<unit>/<unit>_pos<position>.faa, with seqIDs as headers. A protein that is
+    in several units is written for each of them. With force, FASTA files of an earlier export in the
+    same directory are removed first, so no files of units that no longer exist stay behind.
+
+    Returns the path of the <dataset>_unit_sequences directory."""
+    for path in (db_path, unit_genes_path):
+        if not Path(path).is_file():
+            raise FileNotFoundError(f"Not found: {path}")
+    directory = _sequences_dir(output_dir, Path(unit_genes_path).stem.removesuffix('_unit_genes'))
+    _check_export_dir(directory, force)
+    n_units = len({unit for chunk in pd.read_csv(unit_genes_path, sep='\t', usecols=['unit'], dtype=str,
+                                                 chunksize=SPLIT_CHUNK_ROWS) for unit in chunk['unit'].unique()})
+
+    n_files, n_sequences, n_missing = 0, 0, 0
+    conn = _connect_readonly(db_path)
+    try:
+        # find out that the database does not fit the table before an earlier export is removed
+        head = pd.read_csv(unit_genes_path, sep='\t', usecols=['seqID'], dtype=str, nrows=SEQUENCE_BATCH)
+        if len(head) and not _read_sequences(conn, head['seqID'].tolist()):
+            raise ValueError(f"{db_path} has none of the sequences of the first {len(head)} genes in "
+                             f"{unit_genes_path}; use the database of the cugo_units run")
+        old_files = _exported_files(directory)
+        if old_files:
+            logger.warning(f"Removing {len(old_files)} FASTA files of an earlier export in {directory}")
+            for path in old_files:
+                path.unlink()
+            for unit_dir in {path.parent for path in old_files}:
+                if not any(unit_dir.iterdir()):
+                    unit_dir.rmdir()
+
+        directory.mkdir(parents=True, exist_ok=True)
+        for unit, members in tqdm(_unit_members(unit_genes_path), total=n_units, desc='Exporting unit sequences',
+                                  unit='unit'):
+            unit_dir = directory / unit
+            unit_dir.mkdir(exist_ok=True)
+            for position, group in members.groupby('unit_position', sort=False):
+                n_written = 0
+                seq_ids = group['seqID'].drop_duplicates().tolist()
+                with open(unit_dir / f'{unit}_pos{position}.faa', 'w') as out:
+                    for start in range(0, len(seq_ids), SEQUENCE_BATCH):
+                        batch = seq_ids[start:start + SEQUENCE_BATCH]
+                        sequences = _read_sequences(conn, batch)
+                        out.writelines(f'>{s}\n{sequences[s]}\n' for s in batch if s in sequences)
+                        n_written += len(sequences)
+                n_files += 1
+                n_sequences += n_written
+                n_missing += len(seq_ids) - n_written
+    finally:
+        conn.close()
+    if n_missing:
+        logger.warning(f"{n_missing} unit members have no sequence in {db_path} and were left out")
+    logger.info(f"Wrote {n_sequences} sequences to {n_files} FASTA files of {n_units} units in {directory}")
+    return str(directory)
+
+
 def cugo_units(db_path: str,
                cog_nodes: str = None,
                kegg_nodes: str = None,
@@ -1316,9 +1431,12 @@ def cugo_units(db_path: str,
                min_instance_members: int = 2,
                unit_min_weight: float = 0.5,
                min_occupancy: float = 0.5,
+               export: bool = False,
                threads: int = 1,
                force: bool = False) -> tuple:
-    """Run steps 1-3: merge modules, locate module instances, partition modules into units."""
+    """Run steps 1-3: merge modules, locate module instances, partition modules into units.
+
+    With export, also write the protein sequences of the units (see export_unit_sequences)."""
     if not 0.0 < unit_min_weight <= 1.0:
         raise ValueError('--unit_min_weight must be larger than 0 and at most 1')
     if not 0.0 < min_occupancy <= 1.0:
@@ -1327,12 +1445,18 @@ def cugo_units(db_path: str,
     dataset = _dataset_name(db_path, genome_id_list, taxonomy_list)
     for name in UNIT_TABLES:
         ensure_path(output_dir, f'{dataset}_{name}.tsv', force=force)
+    if export:
+        _check_export_dir(_sequences_dir(output_dir, dataset), force)
     _, instances_path, genes_path = module_instances(
         db_path=db_path, cog_nodes=cog_nodes, kegg_nodes=kegg_nodes, pfam_nodes=pfam_nodes,
         output_dir=output_dir, genome_id_list=genome_id_list, taxonomy_list=taxonomy_list,
         taxonomy_column=taxonomy_column, merge_min_overlap=merge_min_overlap, max_gap=max_gap,
         max_flank=max_flank, cugo_border=cugo_border, min_instance_members=min_instance_members,
         threads=threads, force=force)
-    return partition_units(instances_path=instances_path, genes_path=genes_path, output_dir=output_dir,
-                           max_gap=max_gap, max_flank=max_flank, unit_min_weight=unit_min_weight,
-                           min_occupancy=min_occupancy, threads=threads, force=force)
+    unit_paths = partition_units(instances_path=instances_path, genes_path=genes_path, output_dir=output_dir,
+                                 max_gap=max_gap, max_flank=max_flank, unit_min_weight=unit_min_weight,
+                                 min_occupancy=min_occupancy, threads=threads, force=force)
+    if export:
+        export_unit_sequences(db_path=db_path, unit_genes_path=unit_paths[UNIT_TABLES.index('unit_genes')],
+                              output_dir=output_dir, force=force)
+    return unit_paths

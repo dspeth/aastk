@@ -31,6 +31,8 @@ def print_help():
     cugo_select    Select genomic position from cugo analysis and retrieve sequences
     cugo_units_partition
                    Repeat the last step of cugo_units (partition modules into units) with other settings
+    cugo_units_export
+                   Export the protein sequences of all units, one directory per unit
     filter         Filter sequence dataset to remove non-homologous sequences
     list_metadata  List available metadata
 
@@ -75,7 +77,7 @@ def main():
     from aastk.db.export import export_fasta, export_by_metadata
     from aastk.db.gene_family import gene_family
     from aastk.network import network, network_plot
-    from aastk.cugo_units import cugo_units, partition_units
+    from aastk.cugo_units import cugo_units, export_unit_sequences, partition_units
 
     output_dir = getattr(args, 'output', getattr(args, 'output_dir', None))
     logger = logger_setup(silent=args.silent, output_dir=output_dir)
@@ -382,6 +384,7 @@ def main():
                 min_instance_members=args.min_instance_members,
                 unit_min_weight=args.unit_min_weight,
                 min_occupancy=args.min_occupancy,
+                export=args.export,
                 threads=args.threads,
                 force=args.force
             )
@@ -396,6 +399,14 @@ def main():
                 unit_min_weight=args.unit_min_weight,
                 min_occupancy=args.min_occupancy,
                 threads=args.threads,
+                force=args.force
+            )
+
+        elif args.subparser_name == 'cugo_units_export':
+            export_unit_sequences(
+                db_path=args.db_path,
+                unit_genes_path=args.unit_genes_path,
+                output_dir=args.output,
                 force=args.force
             )
 

@@ -155,8 +155,9 @@ def __exaggeration(group, required=False):
 
 def __export(group, required=False):
     group.add_argument('--export', action='store_true', required=required,
-                       help='Automatically export a FASTA file for each position whose homogeneity '
-                            'and sequence frequency pass their thresholds')
+                       help='Also export protein sequences as FASTA files. cugo: one file for each position whose '
+                            'homogeneity and sequence frequency pass their thresholds; cugo_units: one directory '
+                            'per unit with one file per unit position')
 
 def __export_dir(group, required=False):
     group.add_argument('--export_dir', type=str, default=None, required=required,
@@ -497,6 +498,10 @@ def __tmhmm_tar_path(group, required=False):
     group.add_argument('-t', '--tmhmm_tar_path', type=str, required=required,
                        help='Path to gzipped tar archive of tmhmm files')
 
+def __unit_genes_path(group, required=False):
+    group.add_argument('--unit_genes_path', type=str, required=required,
+                       help='Path to unit gene table (<dataset>_unit_genes.tsv from aastk cugo_units)')
+
 def __unit_min_weight(group, required=False):
     group.add_argument('--unit_min_weight', type=float, default=0.5, required=required,
                        help='Minimum fraction of instances in which two genes occur together in the same order and '
@@ -834,6 +839,7 @@ def get_main_parser():
             __min_instance_members(grp)
             __unit_min_weight(grp)
             __min_occupancy(grp)
+            __export(grp)
             __genome_id_list(grp)
             __taxonomy_list(grp)
             __taxonomy_column(grp)
@@ -852,6 +858,14 @@ def get_main_parser():
             __max_flank(grp)
             __output(grp)
             __threads(grp)
+            __force(grp)
+
+    with subparser(sub_parsers, 'cugo_units_export', 'Export the protein sequences of all units: one directory per unit, one FASTA file per unit position') as parser:
+        with arg_group(parser, 'Required arguments') as grp:
+            __db_path(grp, required=True)
+            __unit_genes_path(grp, required=True)
+        with arg_group(parser, 'Optional') as grp:
+            __output(grp)
             __force(grp)
 
     with subparser(sub_parsers, 'gene_family', 'Generate per-gene-family info/synteny/validation YAML files from a GlobDB protein master sheet') as parser:
