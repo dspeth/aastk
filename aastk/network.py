@@ -56,7 +56,8 @@ GENOME_MATRIX_CHUNK = 1000
 MAX_GENOMES = 2 ** 24
 # default thresholds for cugo edges that form modules (raised to the edge filters if those are stricter)
 PARTITION_MIN_EDGE_COUNT = 5
-PARTITION_MIN_WEIGHT_LOW = 0.5
+PARTITION_MIN_WEIGHT_HIGH = 0.5
+PARTITION_MIN_WEIGHT_LOW = 0.3    # keeps annotations with many partners from chaining most modules together
 
 EDGE_TYPES = ['cugo', 'genome']
 EDGE_COLUMNS = ['source', 'target', 'edge_type', 'source_count', 'target_count',
@@ -146,30 +147,41 @@ def _validate_filters(min_edge_count: int, min_weight_high: float, min_weight_lo
 
 
 def _partition_filters(partition: bool, types: list, min_edge_count: int, min_weight_low: float,
-                       partition_min_edge_count: int, partition_min_weight_low: float) -> tuple:
+                       min_weight_high: float, partition_min_edge_count: int, partition_min_weight_low: float,
+                       partition_min_weight_high: float) -> tuple:
     """Check the --partition options and return the thresholds for edges that form modules.
 
-    Thresholds that are not given get the defaults PARTITION_MIN_EDGE_COUNT and PARTITION_MIN_WEIGHT_LOW,
-    raised to the edge filters where those are stricter, so by default modules rest on written edges only.
+    Modules are based on weight_high, so an annotation joins a module when most of its own occurrences are
+    next to a member, also if that member is often found elsewhere. This keeps modules broad; cugo_units
+    splits them into units. The lower minimum weight_low is a safeguard: without it, annotations with many
+    partners chain most of the network into one module. Thresholds that are not given get the defaults
+    PARTITION_MIN_EDGE_COUNT, PARTITION_MIN_WEIGHT_HIGH and PARTITION_MIN_WEIGHT_LOW, raised to the edge
+    filters where those are stricter, so by default modules rest on written edges only.
     Raises a ValueError for thresholds without --partition and for --partition without cugo edges.
 
-    Returns (minimum count, minimum weight_low), or (None, None) without partition.
+    Returns (minimum count, minimum weight_low, minimum weight_high), or three times None without partition.
     """
     if not partition:
-        if partition_min_edge_count is not None or partition_min_weight_low is not None:
-            raise ValueError('--partition_min_edge_count and --partition_min_weight_low need --partition')
-        return None, None
+        if any(value is not None for value in (partition_min_edge_count, partition_min_weight_low,
+                                               partition_min_weight_high)):
+            raise ValueError('--partition_min_edge_count, --partition_min_weight_low and '
+                             '--partition_min_weight_high need --partition')
+        return None, None, None
     if 'cugo' not in types:
         raise ValueError('--partition uses cugo edges; it needs --edge_types cugo or both')
     if partition_min_edge_count is None:
         partition_min_edge_count = max(PARTITION_MIN_EDGE_COUNT, min_edge_count)
     if partition_min_weight_low is None:
         partition_min_weight_low = max(PARTITION_MIN_WEIGHT_LOW, min_weight_low)
+    if partition_min_weight_high is None:
+        partition_min_weight_high = max(PARTITION_MIN_WEIGHT_HIGH, min_weight_high)
     if partition_min_edge_count < 1:
         raise ValueError('--partition_min_edge_count must be at least 1')
-    if not 0.0 <= partition_min_weight_low <= 1.0:
-        raise ValueError('--partition_min_weight_low must be between 0 and 1')
-    return partition_min_edge_count, partition_min_weight_low
+    for name, value in (('--partition_min_weight_low', partition_min_weight_low),
+                        ('--partition_min_weight_high', partition_min_weight_high)):
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f'{name} must be between 0 and 1')
+    return partition_min_edge_count, partition_min_weight_low, partition_min_weight_high
 
 
 def _protein_genomes(conn) -> list:
@@ -721,6 +733,7 @@ def write_network(counts: dict,
                   partition: bool = False,
                   partition_min_edge_count: int = None,
                   partition_min_weight_low: float = None,
+                  partition_min_weight_high: float = None,
                   db_path: str = None,
                   force: bool = False) -> tuple:
     """Write the node and edge tables of the network as TSV, and optionally modules and GraphML.
@@ -731,19 +744,20 @@ def write_network(counts: dict,
     per-edge-type degrees computed from the edges that are written.
 
     With partition, annotations are split into modules: the connected components of the cugo edges with
-    min(source_count, target_count) >= partition_min_edge_count, weight_low >= partition_min_weight_low and
-    weight_high >= min_weight_high. The first two default to PARTITION_MIN_EDGE_COUNT and
-    PARTITION_MIN_WEIGHT_LOW, or to the edge filters if those are stricter; when given they are independent
-    of the edge filters, so a strict partition can be combined with a permissive edge table. Modules are
-    added to the nodes (module, module_size), to the written cugo edges that were used for the partition
-    (module), and written as a module table.
+    min(source_count, target_count) >= partition_min_edge_count, weight_high >= partition_min_weight_high
+    and weight_low >= partition_min_weight_low. These default to PARTITION_MIN_EDGE_COUNT,
+    PARTITION_MIN_WEIGHT_HIGH and PARTITION_MIN_WEIGHT_LOW, or to the edge filters if those are stricter;
+    when given they are independent of the edge filters, so a strict partition can be combined with a
+    permissive edge table. Modules are added to the nodes (module, module_size), to the written cugo edges
+    that were used for the partition (module), and written as a module table.
 
     Returns (node table path, edge table path).
     """
     _validate_filters(min_edge_count, min_weight_high, min_weight_low)
     types = _resolve_edge_types(edge_types)
-    partition_min_edge_count, partition_min_weight_low = _partition_filters(
-        partition, types, min_edge_count, min_weight_low, partition_min_edge_count, partition_min_weight_low)
+    partition_min_edge_count, partition_min_weight_low, partition_min_weight_high = _partition_filters(
+        partition, types, min_edge_count, min_weight_low, min_weight_high,
+        partition_min_edge_count, partition_min_weight_low, partition_min_weight_high)
     edges_path = ensure_path(output_dir, f'{dataset}_network_edges.tsv', force=force)
     nodes_path = ensure_path(output_dir, f'{dataset}_network_nodes.tsv', force=force)
 
@@ -765,7 +779,7 @@ def write_network(counts: dict,
         in_partition = ((edges['edge_type'] == 'cugo')
                         & (min_count >= partition_min_edge_count)
                         & (edges['weight_low'] >= partition_min_weight_low)
-                        & (edges['weight_high'] >= min_weight_high))
+                        & (edges['weight_high'] >= partition_min_weight_high))
         module, modules = cugo_modules(edges[in_partition])
         edges['module'] = edges['source'].map(module).where(in_partition).astype('Int64')
 
@@ -807,8 +821,9 @@ def write_network(counts: dict,
         modules.to_csv(modules_path, sep='\t', index=False, float_format='%.4f')
         sizes = modules['size']
         logger.info(f"Partitioned {int(sizes.sum())} annotations into {len(modules)} modules using "
-                    f"{int(modules['cugo_edges'].sum())} cugo edges with min count >= {partition_min_edge_count} "
-                    f"and weight_low >= {partition_min_weight_low:g} (largest {int(sizes.max()) if len(sizes) else 0}, "
+                    f"{int(modules['cugo_edges'].sum())} cugo edges with min count >= {partition_min_edge_count}, "
+                    f"weight_high >= {partition_min_weight_high:g} and weight_low >= {partition_min_weight_low:g} "
+                    f"(largest {int(sizes.max()) if len(sizes) else 0}, "
                     f"{int((sizes == 2).sum())} pairs); wrote {modules_path}")
 
     if graphml:
@@ -841,6 +856,7 @@ def network(db_path: str,
             partition: bool = False,
             partition_min_edge_count: int = None,
             partition_min_weight_low: float = None,
+            partition_min_weight_high: float = None,
             threads: int = 1,
             force: bool = False) -> tuple:
     """Build an annotation co-occurrence network and write its tables (aastk network).
@@ -861,8 +877,8 @@ def network(db_path: str,
     if cugo_range < 0:
         raise ValueError('--cugo_range must be 0 or larger')
     _validate_filters(min_edge_count, min_weight_high, min_weight_low)
-    _partition_filters(partition, types, min_edge_count, min_weight_low,
-                       partition_min_edge_count, partition_min_weight_low)
+    _partition_filters(partition, types, min_edge_count, min_weight_low, min_weight_high,
+                       partition_min_edge_count, partition_min_weight_low, partition_min_weight_high)
 
     # ===============================
     # Output file names
@@ -914,6 +930,7 @@ def network(db_path: str,
                          partition=partition,
                          partition_min_edge_count=partition_min_edge_count,
                          partition_min_weight_low=partition_min_weight_low,
+                         partition_min_weight_high=partition_min_weight_high,
                          db_path=db_path,
                          force=force)
 

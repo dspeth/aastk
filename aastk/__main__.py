@@ -345,6 +345,7 @@ def main():
                 partition=args.partition,
                 partition_min_edge_count=args.partition_min_edge_count,
                 partition_min_weight_low=args.partition_min_weight_low,
+                partition_min_weight_high=args.partition_min_weight_high,
                 threads=args.threads,
                 force=args.force
             )
@@ -383,6 +384,7 @@ def main():
                 cugo_border=args.cugo_border,
                 min_instance_members=args.min_instance_members,
                 unit_min_weight=args.unit_min_weight,
+                partition_min_weight_high=args.partition_min_weight_high,
                 min_occupancy=args.min_occupancy,
                 export=args.export,
                 threads=args.threads,
@@ -397,6 +399,7 @@ def main():
                 max_gap=args.max_gap,
                 max_flank=args.max_flank,
                 unit_min_weight=args.unit_min_weight,
+                partition_min_weight_high=args.partition_min_weight_high,
                 min_occupancy=args.min_occupancy,
                 threads=args.threads,
                 force=args.force

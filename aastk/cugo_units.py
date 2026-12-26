@@ -23,7 +23,9 @@ neighbouring CUGO units are never part of one instance, or of one unit.
 Step 3 - units: each merged module is partitioned into units, using gene order and length.
 Member annotations are split into length classes where their length distribution has more than
 one peak (tokens). Tokens that occur in the same instances in a consistent order and relative
-orientation (fraction of the more frequent token's instances >= --unit_min_weight) are grouped.
+orientation (fraction of the more frequent token's instances >= --unit_min_weight) are grouped. With
+--partition_min_weight_high, the fraction of the less frequent token's instances is used for this instead,
+which also groups genes that are only present in some of the instances.
 For each group, every instance window (the group's genes plus up to --max_flank flanking genes) is
 aligned to a reference window - the most common arrangement - scoring shared annotation, length
 similarity and relative strand, with a penalty per inserted gene, so the length profile must be
@@ -783,13 +785,15 @@ def _tokens(members: pd.DataFrame) -> pd.Series:
     return tokens
 
 
-def _unit_partition(members: pd.DataFrame, unit_min_weight: float) -> dict:
+def _unit_partition(members: pd.DataFrame, unit_min_weight: float, min_weight_high: float = None) -> dict:
     """Group the tokens of a module that belong to the same unit.
 
     For every pair of tokens, counts the module instances that contain both, separately for each relative
     order and orientation. Two tokens are linked when their most common arrangement occurs in at least
-    unit_min_weight of the instances of the more frequent token. The groups are the connected components of
-    these links; tokens in fewer than MIN_TOKEN_INSTANCES instances and tokens without a link are left out.
+    unit_min_weight of the instances of the more frequent token (as weight_low in the network) or, if
+    min_weight_high is given, in at least min_weight_high of the instances of the less frequent token. The
+    groups are the connected components of these links; tokens in fewer than MIN_TOKEN_INSTANCES instances
+    and tokens without a link are left out.
 
     Returns {token: group number}.
     """
@@ -812,8 +816,9 @@ def _unit_partition(members: pd.DataFrame, unit_min_weight: float) -> dict:
 
     names = sorted(frequent)
     index = {name: k for k, name in enumerate(names)}
+    total, threshold = (max, unit_min_weight) if min_weight_high is None else (min, min_weight_high)
     links = [(a, b) for (a, b), counter in arrangements.items()
-             if max(counter.values()) / max(n_instances[a], n_instances[b]) >= unit_min_weight]
+             if max(counter.values()) / total(n_instances[a], n_instances[b]) >= threshold]
     if not names:
         return {}
     adjacency = coo_matrix((np.ones(len(links)), ([index[a] for a, _ in links], [index[b] for _, b in links])),
@@ -1202,11 +1207,13 @@ def _describe_positions(unit_id: str, segment: np.ndarray, occupancy: np.ndarray
 # Step 3: partition one module into units
 # ======================================
 def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame, max_gap: int,
-                      max_flank: int, unit_min_weight: float, min_occupancy: float) -> tuple:
+                      max_flank: int, unit_min_weight: float, min_occupancy: float,
+                      min_weight_high: float = None) -> tuple:
     """Partition one merged module into units and place their instances (worker).
 
     1. tokens: member annotations, split into length classes;
-    2. token groups: connected components of tokens co-occurring in a consistent order and orientation;
+    2. token groups: connected components of tokens co-occurring in a consistent order and orientation
+       (_unit_partition, with unit_min_weight or min_weight_high);
     3. per group, windows (group genes + flanks) are aligned to a reference window on annotation,
        length and strand, with a penalty per inserted gene; reference positions present in at least
        min_occupancy of the complete windows form the core, unannotated positions included;
@@ -1225,7 +1232,7 @@ def _partition_module(module: int, genes: pd.DataFrame, instances: pd.DataFrame,
     members = genes[genes['role'] == 'member']
     genes['token'] = ''
     genes.loc[members.index, 'token'] = _tokens(members)
-    group_of = _unit_partition(genes.loc[members.index], unit_min_weight)
+    group_of = _unit_partition(genes.loc[members.index], unit_min_weight, min_weight_high)
     groups = defaultdict(set)
     for token, group in group_of.items():
         groups[group].add(token)
@@ -1355,7 +1362,8 @@ def _split_by_module(path: str, columns: list, dtype: dict, directory: Path, pre
 
 
 def _partition_module_files(module: int, genes_path: Path, instances_path: Path, max_gap: int,
-                            max_flank: int, unit_min_weight: float, min_occupancy: float) -> tuple:
+                            max_flank: int, unit_min_weight: float, min_occupancy: float,
+                            min_weight_high: float = None) -> tuple:
     """Read one module's genes and instances and partition it into units (worker).
 
     Reading the files here keeps the data of all modules out of the main process. Returns the tables of
@@ -1364,7 +1372,7 @@ def _partition_module_files(module: int, genes_path: Path, instances_path: Path,
     genes = pd.read_csv(genes_path, sep='\t', keep_default_na=False, dtype=GENE_DTYPES)
     instances = pd.read_csv(instances_path, sep='\t', keep_default_na=False, dtype=INSTANCE_DTYPES)
     unit_rows, position_rows, instance_rows, gene_rows = _partition_module(
-        module, genes, instances, max_gap, max_flank, unit_min_weight, min_occupancy)
+        module, genes, instances, max_gap, max_flank, unit_min_weight, min_occupancy, min_weight_high)
     return unit_rows, position_rows, instance_rows, _tsv_lines(gene_rows), len(gene_rows)
 
 
@@ -1538,6 +1546,7 @@ def partition_units(instances_path: str,
                     max_gap: int = 5,
                     max_flank: int = None,
                     unit_min_weight: float = 0.5,
+                    partition_min_weight_high: float = None,
                     min_occupancy: float = 0.5,
                     threads: int = 1,
                     force: bool = False) -> tuple:
@@ -1546,7 +1555,9 @@ def partition_units(instances_path: str,
     Splits the module instance and instance gene tables of module_instances() by module, partitions the
     modules in parallel (_partition_module), and then compares the units to find overlaps and the primary
     instance at each locus (_find_overlaps). max_gap and max_flank must be the values used in
-    module_instances() (--cugo_border is read from the tables).
+    module_instances() (--cugo_border is read from the tables). The genes of a module are grouped on
+    unit_min_weight, or on partition_min_weight_high if that is given (_unit_partition); unit_min_weight
+    is always used to cut the units (_segments).
 
     Writes <dataset>_units.tsv (unit types), <dataset>_unit_positions.tsv (consensus positions),
     <dataset>_unit_instances.tsv, <dataset>_unit_genes.tsv, and <dataset>_unit_overlaps.tsv and
@@ -1564,6 +1575,8 @@ def partition_units(instances_path: str,
     # ===============================
     if not 0.0 < unit_min_weight <= 1.0:
         raise ValueError('--unit_min_weight must be larger than 0 and at most 1')
+    if partition_min_weight_high is not None and not 0.0 < partition_min_weight_high <= 1.0:
+        raise ValueError('--partition_min_weight_high must be larger than 0 and at most 1')
     if not 0.0 < min_occupancy <= 1.0:
         raise ValueError('--min_occupancy must be larger than 0 and at most 1')
     max_flank = _flank_size(max_gap, max_flank)
@@ -1600,7 +1613,7 @@ def partition_units(instances_path: str,
             genes_file.write('\t'.join(UNIT_GENE_COLUMNS) + '\n')
 
             tasks = ((module, tmp / f'genes_{module}.tsv', tmp / f'instances_{module}.tsv', max_gap,
-                      max_flank, unit_min_weight, min_occupancy) for module in modules)
+                      max_flank, unit_min_weight, min_occupancy, partition_min_weight_high) for module in modules)
             with tqdm(total=len(modules), desc='Partitioning modules', unit='module') as bar:
                 for unit_rows, position_rows, instance_rows, gene_text, n_rows in _ordered_results(
                         executor, _partition_module_files, tasks, threads):
@@ -1815,6 +1828,7 @@ def cugo_units(db_path: str,
                cugo_border: bool = False,
                min_instance_members: int = 2,
                unit_min_weight: float = 0.5,
+               partition_min_weight_high: float = None,
                min_occupancy: float = 0.5,
                export: bool = False,
                threads: int = 1,
@@ -1832,6 +1846,8 @@ def cugo_units(db_path: str,
     # ===============================
     if not 0.0 < unit_min_weight <= 1.0:
         raise ValueError('--unit_min_weight must be larger than 0 and at most 1')
+    if partition_min_weight_high is not None and not 0.0 < partition_min_weight_high <= 1.0:
+        raise ValueError('--partition_min_weight_high must be larger than 0 and at most 1')
     if not 0.0 < min_occupancy <= 1.0:
         raise ValueError('--min_occupancy must be larger than 0 and at most 1')
     # fail on existing step 3 output before the steps 1-2 run
@@ -1852,6 +1868,7 @@ def cugo_units(db_path: str,
         threads=threads, force=force)
     unit_paths = partition_units(instances_path=instances_path, genes_path=genes_path, output_dir=output_dir,
                                  max_gap=max_gap, max_flank=max_flank, unit_min_weight=unit_min_weight,
+                                 partition_min_weight_high=partition_min_weight_high,
                                  min_occupancy=min_occupancy, threads=threads, force=force)
     if export:
         export_unit_sequences(db_path=db_path, unit_genes_path=unit_paths[UNIT_TABLES.index('unit_genes')],

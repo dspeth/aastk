@@ -2,13 +2,14 @@
 import logging
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 import pandas as pd
 
 from aastk import cugo_units as cu
 from aastk.db.setup import setup_database
-from aastk.network import select_genomes
+from aastk.network import _partition_filters, select_genomes, write_network
 from aastk.util import compress_sequence
 
 MEMBERS = ['COG0001', 'COG0002', 'COG0003']
@@ -122,6 +123,38 @@ class CugoUnitsTest(DatabaseTest):
         self.addCleanup(setattr, cu, 'SPLIT_CHUNK_ROWS', original)
         members = [(unit, group['seqID'].tolist()) for unit, group in cu._unit_members(path)]
         self.assertEqual(members, [('U1', ['a', 'c']), ('U2', ['d', 'e'])])
+
+
+class PartitionWeightTest(DatabaseTest):
+    # A occurs in 10 CUGO units, B in 40; they share 6, so weight_high is 0.6 and weight_low 0.15
+    COUNTS = {'node_protein': Counter(A=10, B=40), 'node_cugo': Counter(A=10, B=40),
+              'node_genome': Counter(A=10, B=40), 'cugo_directed': Counter({('A', 'B'): 6, ('B', 'A'): 6}),
+              'cugo_pair_genomes': Counter({('A', 'B'): 6})}
+
+    def n_modules(self, **options) -> int:
+        nodes_path, _ = write_network(self.COUNTS, str(self.dir), 'x', edge_types='cugo', partition=True,
+                                      force=True, **options)
+        return pd.read_csv(nodes_path, sep='\t')['module'].nunique()
+
+    def test_network_modules(self):
+        self.assertEqual(self.n_modules(), 0)   # below the default minimum weight_low
+        self.assertEqual(self.n_modules(partition_min_weight_low=0.1), 1)
+        self.assertEqual(self.n_modules(partition_min_weight_low=0.1, partition_min_weight_high=0.7), 0)
+
+    def test_thresholds_follow_edge_filters(self):
+        self.assertEqual(_partition_filters(True, ['cugo'], 1, 0.0, 0.0, None, None, None), (5, 0.3, 0.5))
+        self.assertEqual(_partition_filters(True, ['cugo'], 8, 0.4, 0.6, None, None, None), (8, 0.4, 0.6))
+        self.assertEqual(_partition_filters(True, ['cugo'], 8, 0.4, 0.6, 1, 0.0, 0.2), (1, 0.0, 0.2))
+        with self.assertRaises(ValueError):
+            _partition_filters(False, ['cugo'], 1, 0.0, 0.0, None, None, 0.5)
+
+    def test_unit_groups(self):
+        # B is in all 20 instances, A only in 8 of them
+        rows = [(i, token, position, '>') for i in range(20) for position, token in enumerate('AB')
+                if token == 'B' or i < 8]
+        members = pd.DataFrame(rows, columns=['instance', 'token', 'position', 'relative_strand'])
+        self.assertEqual(cu._unit_partition(members, 0.5), {})
+        self.assertEqual(set(cu._unit_partition(members, 0.5, 0.9)), {'A', 'B'})
 
 
 if __name__ == '__main__':

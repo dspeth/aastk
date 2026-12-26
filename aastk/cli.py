@@ -390,7 +390,7 @@ def __perplexity(group, required=False):
 def __partition(group, required=False):
     group.add_argument('--partition', action='store_true', required=required,
                        help='Partition annotations into modules: connected components of the cugo edges that pass '
-                            '--partition_min_edge_count, --partition_min_weight_low and --min_weight_high')
+                            '--partition_min_edge_count, --partition_min_weight_high and --partition_min_weight_low')
 
 def __partition_min_edge_count(group, required=False):
     group.add_argument('--partition_min_edge_count', type=int, default=None, required=required,
@@ -399,8 +399,16 @@ def __partition_min_edge_count(group, required=False):
 
 def __partition_min_weight_low(group, required=False):
     group.add_argument('--partition_min_weight_low', type=float, default=None, required=required,
-                       help='Minimum weight_low for a cugo edge to join annotations into a module '
-                            '(default: 0.5, or --min_weight_low if higher)')
+                       help='Minimum weight_low for a cugo edge to join annotations into a module, in addition to '
+                            '--partition_min_weight_high; low values can chain most annotations into one module '
+                            '(default: 0.3, or --min_weight_low if higher)')
+
+def __partition_min_weight_high(group, required=False):
+    group.add_argument('--partition_min_weight_high', type=float, default=None, required=required,
+                       help='network: minimum weight_high for a cugo edge to join annotations into a module '
+                            '(default: 0.5, or --min_weight_high if higher). cugo_units, cugo_units_partition: '
+                            'group the genes of a module on weight_high, the fraction of instances of the less '
+                            'frequent gene, instead of --unit_min_weight (default: not used)')
 
 def __plot_type(group, required=False):
     group.add_argument('--plot_type', type=str, choices=['ego', 'heatmap'], required=required,
@@ -504,8 +512,8 @@ def __unit_genes_path(group, required=False):
 
 def __unit_min_weight(group, required=False):
     group.add_argument('--unit_min_weight', type=float, default=0.5, required=required,
-                       help='Minimum fraction of instances in which two genes occur together in the same order and '
-                            'orientation to place them in one unit (default: 0.5)')
+                       help='Minimum fraction of instances of the more frequent gene in which two genes occur '
+                            'together in the same order and orientation to place them in one unit (default: 0.5)')
 
 def __update(group, required=False):
     group.add_argument('--update', action='store_true', required=required,
@@ -802,6 +810,7 @@ def get_main_parser():
             __partition(grp)
             __partition_min_edge_count(grp)
             __partition_min_weight_low(grp)
+            __partition_min_weight_high(grp)
             __output(grp)
             __threads(grp)
             __force(grp)
@@ -838,6 +847,7 @@ def get_main_parser():
             __cugo_border(grp)
             __min_instance_members(grp)
             __unit_min_weight(grp)
+            __partition_min_weight_high(grp)
             __min_occupancy(grp)
             __export(grp)
             __genome_id_list(grp)
@@ -853,6 +863,7 @@ def get_main_parser():
             __instance_genes_path(grp, required=True)
         with arg_group(parser, 'Optional') as grp:
             __unit_min_weight(grp)
+            __partition_min_weight_high(grp)
             __min_occupancy(grp)
             __max_gap(grp)
             __max_flank(grp)
