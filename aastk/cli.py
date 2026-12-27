@@ -400,13 +400,13 @@ def __partition_min_edge_count(group, required=False):
 def __partition_min_weight_low(group, required=False):
     group.add_argument('--partition_min_weight_low', type=float, default=None, required=required,
                        help='Minimum weight_low for a cugo edge to join annotations into a module, in addition to '
-                            '--partition_min_weight_high; low values can chain most annotations into one module '
-                            '(default: 0.3, or --min_weight_low if higher)')
+                            '--partition_min_weight_high; raise it if modules are chained together '
+                            '(default: 0, or --min_weight_low if higher)')
 
 def __partition_min_weight_high(group, required=False):
     group.add_argument('--partition_min_weight_high', type=float, default=None, required=required,
                        help='network: minimum weight_high for a cugo edge to join annotations into a module '
-                            '(default: 0.5, or --min_weight_high if higher). cugo_units, cugo_units_partition: '
+                            '(default: 0, or --min_weight_high if higher). cugo_units, cugo_units_partition: '
                             'group the genes of a module on weight_high, the fraction of instances of the less '
                             'frequent gene, instead of --unit_min_weight (default: not used)')
 

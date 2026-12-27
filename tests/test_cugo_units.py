@@ -137,12 +137,12 @@ class PartitionWeightTest(DatabaseTest):
         return pd.read_csv(nodes_path, sep='\t')['module'].nunique()
 
     def test_network_modules(self):
-        self.assertEqual(self.n_modules(), 0)   # below the default minimum weight_low
-        self.assertEqual(self.n_modules(partition_min_weight_low=0.1), 1)
-        self.assertEqual(self.n_modules(partition_min_weight_low=0.1, partition_min_weight_high=0.7), 0)
+        self.assertEqual(self.n_modules(), 1)
+        self.assertEqual(self.n_modules(partition_min_weight_low=0.2), 0)
+        self.assertEqual(self.n_modules(partition_min_weight_high=0.7), 0)
 
     def test_thresholds_follow_edge_filters(self):
-        self.assertEqual(_partition_filters(True, ['cugo'], 1, 0.0, 0.0, None, None, None), (5, 0.3, 0.5))
+        self.assertEqual(_partition_filters(True, ['cugo'], 1, 0.0, 0.0, None, None, None), (5, 0.0, 0.0))
         self.assertEqual(_partition_filters(True, ['cugo'], 8, 0.4, 0.6, None, None, None), (8, 0.4, 0.6))
         self.assertEqual(_partition_filters(True, ['cugo'], 8, 0.4, 0.6, 1, 0.0, 0.2), (1, 0.0, 0.2))
         with self.assertRaises(ValueError):

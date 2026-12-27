@@ -56,8 +56,6 @@ GENOME_MATRIX_CHUNK = 1000
 MAX_GENOMES = 2 ** 24
 # default thresholds for cugo edges that form modules (raised to the edge filters if those are stricter)
 PARTITION_MIN_EDGE_COUNT = 5
-PARTITION_MIN_WEIGHT_HIGH = 0.5
-PARTITION_MIN_WEIGHT_LOW = 0.3    # keeps annotations with many partners from chaining most modules together
 
 EDGE_TYPES = ['cugo', 'genome']
 EDGE_COLUMNS = ['source', 'target', 'edge_type', 'source_count', 'target_count',
@@ -151,12 +149,12 @@ def _partition_filters(partition: bool, types: list, min_edge_count: int, min_we
                        partition_min_weight_high: float) -> tuple:
     """Check the --partition options and return the thresholds for edges that form modules.
 
-    Modules are based on weight_high, so an annotation joins a module when most of its own occurrences are
-    next to a member, also if that member is often found elsewhere. This keeps modules broad; cugo_units
-    splits them into units. The lower minimum weight_low is a safeguard: without it, annotations with many
-    partners chain most of the network into one module. Thresholds that are not given get the defaults
-    PARTITION_MIN_EDGE_COUNT, PARTITION_MIN_WEIGHT_HIGH and PARTITION_MIN_WEIGHT_LOW, raised to the edge
-    filters where those are stricter, so by default modules rest on written edges only.
+    With a minimum weight_high, an annotation joins a module when enough of its own occurrences are next to
+    a member, also if that member is often found elsewhere. This keeps modules broad; cugo_units splits
+    them into units. A minimum weight_low also keeps annotations with many partners from chaining modules
+    together. Thresholds that are not given get the defaults PARTITION_MIN_EDGE_COUNT and no minimum
+    weights, raised to the edge filters where those are stricter, so by default modules rest on written
+    edges only.
     Raises a ValueError for thresholds without --partition and for --partition without cugo edges.
 
     Returns (minimum count, minimum weight_low, minimum weight_high), or three times None without partition.
@@ -172,9 +170,9 @@ def _partition_filters(partition: bool, types: list, min_edge_count: int, min_we
     if partition_min_edge_count is None:
         partition_min_edge_count = max(PARTITION_MIN_EDGE_COUNT, min_edge_count)
     if partition_min_weight_low is None:
-        partition_min_weight_low = max(PARTITION_MIN_WEIGHT_LOW, min_weight_low)
+        partition_min_weight_low = min_weight_low
     if partition_min_weight_high is None:
-        partition_min_weight_high = max(PARTITION_MIN_WEIGHT_HIGH, min_weight_high)
+        partition_min_weight_high = min_weight_high
     if partition_min_edge_count < 1:
         raise ValueError('--partition_min_edge_count must be at least 1')
     for name, value in (('--partition_min_weight_low', partition_min_weight_low),
@@ -745,11 +743,11 @@ def write_network(counts: dict,
 
     With partition, annotations are split into modules: the connected components of the cugo edges with
     min(source_count, target_count) >= partition_min_edge_count, weight_high >= partition_min_weight_high
-    and weight_low >= partition_min_weight_low. These default to PARTITION_MIN_EDGE_COUNT,
-    PARTITION_MIN_WEIGHT_HIGH and PARTITION_MIN_WEIGHT_LOW, or to the edge filters if those are stricter;
-    when given they are independent of the edge filters, so a strict partition can be combined with a
-    permissive edge table. Modules are added to the nodes (module, module_size), to the written cugo edges
-    that were used for the partition (module), and written as a module table.
+    and weight_low >= partition_min_weight_low. These default to PARTITION_MIN_EDGE_COUNT, 0 and 0, or to
+    the edge filters if those are stricter; when given they are independent of the edge filters, so a
+    strict partition can be combined with a permissive edge table. Modules are added to the nodes (module,
+    module_size), to the written cugo edges that were used for the partition (module), and written as a
+    module table.
 
     Returns (node table path, edge table path).
     """
